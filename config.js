@@ -17,7 +17,7 @@ window.NAS_CONFIG = {
   // Only one device can be the NAS. Once you've chosen it (Settings → Use this device as NAS),
   // set this to true and push: then no other device can set itself up as NAS, even while
   // the NAS is offline. The NAS can still hand its role over (Settings → Devices → Make NAS).
-  NAS_LOCKED: false,
+  NAS_LOCKED: true,
 
   // NAS phone lost or broken? Change this number (e.g. 1 → 2) AND set NAS_LOCKED back to
   // false, push, then set up a new NAS. The old NAS steps down if it ever comes back.
