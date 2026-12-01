@@ -919,7 +919,7 @@ async function runQueue() {
       item.state = 'uploading'; emit('queue');
       try {
         await Api.upload(item.file, (p) => { item.progress = p; if (item.bar) item.bar.style.width = (p * 100).toFixed(1) + '%'; if (item.pct) item.pct.textContent = Math.round(p * 100) + '%'; });
-        item.state = 'done'; item.file = null;
+        item.state = 'done'; item.file = null; item.doneAt = Date.now();
       } catch (e) { item.state = 'error'; item.error = e.message; }
       emit('queue');
     }
@@ -948,10 +948,17 @@ function UploadView() {
         h('div', { class: 'row between' }, h('h2', {}, 'Transfers'),
           h('span', { class: 'small muted' }, `${doneCount}/${queue.length} done`),
           doneCount ? h('button', { class: 'btn sm ghost', onclick: () => { for (let i = queue.length - 1; i >= 0; i--) if (queue[i].state === 'done') { if (queue[i].preview) URL.revokeObjectURL(queue[i].preview); queue.splice(i, 1); } emit('queue'); } }, 'Clear done') : null),
-        h('div', { class: 'queue' }, queue.map(QueueRow)));
+        h('div', { class: 'queue' }, orderedQueue().map(QueueRow)));
     }),
     h('p', { class: 'small muted', style: 'text-align:center' }, 'Keep this screen open until uploads finish.'),
   ];
+}
+/* Uploading first, then queued, then failed; finished uploads drop to the end in the order they finished. */
+function orderedQueue() {
+  const rank = { uploading: 0, waiting: 1, error: 2, done: 3 };
+  return queue.map((q, i) => [q, i])
+    .sort(([a, ai], [b, bi]) => rank[a.state] - rank[b.state] || (a.state === 'done' ? a.doneAt - b.doneAt : ai - bi))
+    .map(([q]) => q);
 }
 function QueueRow(q) {
   const name = q.file?.name || q.name || 'file'; q.name = name;
