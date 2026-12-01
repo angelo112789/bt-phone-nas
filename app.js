@@ -213,10 +213,15 @@ class NasServer {
       if (e.type === 'unavailable-id') {
         p.destroy();
         if (this.onSetupConflict && !this.everOnline) { this.onSetupConflict(); return; }
-        // After a reconnect the signalling server may still hold our old session for a moment.
-        const limit = this.everOnline ? Math.max(this.claimRetries, 10) : this.claimRetries;
-        if (attempt < limit) { this.setStatus('reconnecting'); setTimeout(() => this.open(attempt + 1), 3000); }
-        else this.setStatus('conflict');
+        // The address is still held, usually by this device's own previous session (app killed,
+        // signal lost) which the signalling server releases within about a minute. The real NAS
+        // never gives up; other devices can't legitimately hold it (one-NAS rules).
+        const established = this.everOnline || NasInfo.read()?.deviceId === ME.id;
+        if (established || attempt < this.claimRetries) {
+          this.setStatus('reclaiming');
+          clearTimeout(this.claimT);
+          this.claimT = setTimeout(() => this.open(attempt + 1), established ? 5000 : 3000);
+        } else this.setStatus('conflict');
       } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
         this.setStatus('reconnecting'); this.heal(5000);
       } else console.warn('NAS peer error', e.type, e);
@@ -231,7 +236,7 @@ class NasServer {
     }, ms);
   }
   wake() { if (this.peer && (this.peer.disconnected || this.peer.destroyed)) this.heal(0); }
-  stop() { this.stopped = true; clearTimeout(this.healT); clearInterval(this.sweepT); this.peer?.destroy(); this.conns.clear(); }
+  stop() { this.stopped = true; clearTimeout(this.healT); clearTimeout(this.claimT); clearInterval(this.sweepT); this.peer?.destroy(); this.conns.clear(); }
 
   saveMembers() { return DB.put('kv', this.members, 'members'); }
   memberList() {
@@ -715,7 +720,7 @@ function statusInfo() {
   const s = NODE.status;
   if (Api.local) return ({
     starting: ['Starting NAS…', 'warn'], online: ['NAS online', 'ok'], reconnecting: ['Reconnecting…', 'warn'],
-    conflict: ['NAS address in use', 'bad'],
+    conflict: ['NAS address in use', 'bad'], reclaiming: ['Reclaiming NAS address…', 'warn'],
   })[s] || [s, ''];
   return ({
     connecting: ['Connecting…', 'warn'], offline: ['NAS offline', 'bad'], auth: ['Checking…', 'warn'],
@@ -760,6 +765,30 @@ function notReadyCard() {
  * ========================================================================= */
 /* Settings is for the NAS device only, or for anyone while no NAS has been set up yet. */
 const canSettings = () => Api.local || !NasInfo.configured;
+
+/* One NAS copy per device. On Android the installed app and Chrome tabs share storage, so
+ * every copy thinks it's the NAS. A Web Lock picks one to serve; the others connect to it like
+ * a member and take over automatically when it closes. */
+const ServerLock = {
+  NAME: 'bt-phone-nas-server', release: null, waiting: null,
+  acquire(onLater) {
+    if (!navigator.locks) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      navigator.locks.request(this.NAME, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          resolve(false);
+          this.waiting = new AbortController();
+          navigator.locks.request(this.NAME, { signal: this.waiting.signal }, () => new Promise((r) => { this.waiting = null; this.release = r; onLater(); }))
+            .catch(() => {}); // aborted
+          return undefined;
+        }
+        resolve(true);
+        return new Promise((r) => { this.release = r; });
+      });
+    });
+  },
+  drop() { this.waiting?.abort(); this.waiting = null; this.release?.(); this.release = null; },
+};
 on('status', () => {
   // e.g. a new device just joined an existing NAS: Settings closes for it.
   if (KEYS && currentRoute() === 'settings' && !canSettings()) go('upload');
@@ -784,6 +813,10 @@ function render() {
         sec(['status'], statusPill, 'status-wrap'),
         h('button', { class: 'btn sm ghost logout', onclick: logout, 'aria-label': 'Log out' }, '⏻ Log out'))),
     h('main', {},
+      sec(['status'], () => NODE?.secondary ? h('div', { class: 'banner' },
+        h('span', { style: 'font-size:1.5rem' }, '🪟'),
+        h('div', { class: 'grow' }, h('strong', {}, 'The NAS is running in another window on this phone'),
+          h('div', { class: 'small muted' }, 'This window is connected to it. Open the other one (the installed app or another tab) for NAS settings — or close it and this window takes over.'))) : null),
       sec(['bg', 'status'], BgBanner),
       ...[].concat(view())),
     sec(['status'], () => [tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), canSettings() ? tab('settings', '⚙️', 'Settings') : null], 'tabbar'),
@@ -1114,7 +1147,8 @@ async function StorageCard() {
       Wake.supported ? h('label', { class: 'check' },
         h('input', { type: 'checkbox', checked: Wake.want, onchange: (e) => { Wake.want = e.target.checked; } }),
         h('span', {}, 'Keep screen awake while serving', Wake.lock ? h('span', { class: 'muted' }, ' (active)') : null, h('div', { class: 'small muted' }, 'The most reliable option, especially on iPhone.'))) : null,
-      NODE.status === 'conflict' ? h('div', { class: 'notice' }, '⚠️ The NAS network address is still taken (usually this phone’s previous session, which clears within a minute). ',
+      NODE.status === 'reclaiming' ? h('p', { class: 'notice' }, '⏳ The NAS network address is still held by an earlier session (for example the app was closed abruptly). It’s released within about a minute — retrying automatically every 5 seconds.') : null,
+      NODE.status === 'conflict' ? h('div', { class: 'notice' }, '⚠️ The NAS network address is in use by another session. ',
         h('button', { class: 'btn sm', onclick: () => NODE.open(0) }, 'Retry')) : null,
       CFG.NAS_LOCKED ? h('p', { class: 'small muted' }, '🔐 NAS is locked in config.js: no other device can set itself up as NAS.') : h('div', { class: 'notice', style: 'display:grid;gap:8px' },
         h('strong', {}, '🔐 Last setup step: lock this NAS'),
@@ -1207,10 +1241,24 @@ const App = {
     if (role === 'nas') await this.becomeNas({ quiet: true }); else this.becomeMember(null, true);
     render();
   },
-  async becomeNas({ claimRetries = 0, quiet = false, setup = false } = {}) {
+  async becomeNas({ claimRetries = 0, quiet = false, setup = false, haveLock = false } = {}) {
     if (setup && NasInfo.configured) { toast('A NAS is already set up for this group'); return; }
     NODE?.stop();
     LS.set('role', 'nas');
+    if (!haveLock) {
+      ServerLock.drop();
+      const primary = await ServerLock.acquire(() => {
+        // The other copy closed: this one takes over serving.
+        if (KEYS && LS.get('role') === 'nas') { this.becomeNas({ quiet: true, haveLock: true }); toast('💾 This window is now serving the NAS'); }
+        else ServerLock.drop();
+      });
+      if (!primary) {
+        NODE = new NasClient(); NODE.secondary = true; NODE.start();
+        Wake.apply(); KeepAlive.stop();
+        ['status', 'files', 'members'].forEach(emit);
+        return;
+      }
+    }
     NODE = new NasServer({
       claimRetries,
       onSetupConflict: setup ? () => { this.becomeMember(); toast('Another device has just become the NAS', 5000); } : null,
@@ -1223,7 +1271,7 @@ const App = {
     ['status', 'files', 'members'].forEach(emit);
   },
   becomeMember(reason, quiet) {
-    NODE?.stop();
+    NODE?.stop(); ServerLock.drop();
     LS.set('role', 'member');
     NODE = new NasClient(); NODE.start();
     Wake.apply(); KeepAlive.stop();
@@ -1231,7 +1279,7 @@ const App = {
     if (!quiet) ['status', 'files', 'members'].forEach(emit);
   },
   lock(forget) {
-    NODE?.stop(); NODE = null; KEYS = null;
+    NODE?.stop(); NODE = null; KEYS = null; ServerLock.drop();
     sessionStorage.removeItem('nas.keys');
     if (forget) LS.set('keys', null);
     Wake.apply(); KeepAlive.stop(); render();
