@@ -686,7 +686,7 @@ function currentRoute() {
   const base = new URL(BASE).pathname;
   let rel = location.pathname.startsWith(base) ? location.pathname.slice(base.length) : '';
   rel = rel.replace(/index\.html$/, '').replace(/\/+$/, '');
-  return ROUTES.includes(rel) ? rel : 'download';
+  return ROUTES.includes(rel) ? rel : 'upload'; // home = Upload
 }
 function go(route) {
   const url = new URL(route + '/', BASE).href;
@@ -734,11 +734,19 @@ function notReadyCard() {
 /* =========================================================================
  * Views
  * ========================================================================= */
+/* Settings is for the NAS device only, or for anyone while no NAS has been set up yet. */
+const canSettings = () => Api.local || !NasInfo.configured;
+on('status', () => {
+  // e.g. a new device just joined an existing NAS: Settings closes for it.
+  if (KEYS && currentRoute() === 'settings' && !canSettings()) go('upload');
+});
+
 function render() {
   SECS = [];
   const app = document.getElementById('app');
   if (!KEYS) { app.replaceChildren(LockView()); return; }
-  const route = currentRoute();
+  let route = currentRoute();
+  if (route === 'settings' && !canSettings()) { route = 'upload'; history.replaceState({}, '', new URL('upload/', BASE).href); }
   const view = { upload: UploadView, download: DownloadView, settings: SettingsView }[route];
   const tab = (r, ico, label) => h('a', {
     href: new URL(r + '/', BASE).href, class: r === route ? 'active' : '',
@@ -752,8 +760,7 @@ function render() {
     h('main', {},
       sec(['bg', 'status'], BgBanner),
       ...[].concat(view())),
-    h('nav', { class: 'tabbar' },
-      tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), tab('settings', '⚙️', 'Settings')),
+    sec(['status'], () => [tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), canSettings() ? tab('settings', '⚙️', 'Settings') : null], 'tabbar'),
   );
 }
 

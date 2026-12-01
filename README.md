@@ -4,9 +4,9 @@ A password-protected web app, hosted free on GitHub Pages, that turns one phone 
 
 | Page        | What it does |
 |-------------|--------------|
-| `/upload`   | Pick photos, videos or any other files and send them to the NAS |
+| `/upload`   | **Home page after login.** Pick photos, videos or any other files and send them to the NAS |
 | `/download` | Browse everything on the NAS (with thumbnails), preview, save to Photos/Files, delete your own uploads |
-| `/settings` | Set up the NAS (first time only), see connected devices, hand the NAS role to another device, background mode, install help, password tools |
+| `/settings` | **NAS device only** (open to everyone while no NAS is set up). Set up the NAS, see connected devices, hand the NAS role to another device, background mode, install help, password tools |
 
 ## Deploy on GitHub Pages
 
