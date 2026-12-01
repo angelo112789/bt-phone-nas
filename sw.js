@@ -1,5 +1,5 @@
 /* Service worker: makes the home-screen app open instantly and work offline (UI shell only). */
-const VERSION = 'phone-nas-v9';
+const VERSION = 'phone-nas-v10';
 const SHELL = [
   './', 'upload/', 'download/', 'settings/',
   'app.js', 'app.css', 'config.js', 'vendor/peerjs.min.js', 'manifest.webmanifest',

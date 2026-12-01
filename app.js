@@ -359,6 +359,22 @@ class NasServer {
     c.conn.send({ t: 'welcome', nasId: ME.id, nasName: ME.name });
     this.membersChanged();
   }
+  /* Take a device off the list. Its uploads stay on the NAS. If it's connected it gets logged
+   * out; logging in again with the password puts it straight back on the list. */
+  async removeMember(deviceId) {
+    if (deviceId === ME.id) return;
+    const mem = this.members.find((m) => m.deviceId === deviceId);
+    this.members = this.members.filter((m) => m.deviceId !== deviceId);
+    await this.saveMembers();
+    for (const c of [...this.conns]) {
+      if (c.deviceId !== deviceId) continue;
+      c.member = false;
+      if (c.conn.open) c.conn.send({ t: 'removed' });
+      setTimeout(() => { try { c.conn.close(); } catch {} this.drop(c); }, 500);
+    }
+    this.membersChanged();
+    toast(`Removed “${mem?.name || 'device'}” — its files stay on the NAS`);
+  }
   appoint(deviceId) {
     const c = this.connFor(deviceId);
     if (!c || !c.member) return toast('That device is offline');
@@ -449,6 +465,7 @@ class NasClient {
       case 'welcome': this.nasName = m.nasName; NasInfo.write(m.nasId, m.nasName); this.setStatus('ready'); emit('files'); emit('members'); return;
       case 'changed': emit('files'); return;
       case 'members-changed': emit('members'); return;
+      case 'removed': App.lock(true); toast('This device was removed from the NAS. Log in again to rejoin.', 6000); return;
       case 'pong': return;
       case 'appoint': App.onAppoint(m); return;
       case 'res': {
@@ -1116,9 +1133,13 @@ async function MembersCard() {
       h('div', { class: 'grow' },
         h('div', {}, h('strong', {}, m.name), m.deviceId === ME.id ? h('span', { class: 'muted' }, ' (this device)') : null, ' ', m.isNas ? h('span', { class: 'badge' }, 'NAS') : null),
         h('div', { class: 'small muted' }, m.online ? 'Online' : m.lastSeen ? 'Last seen ' + fmtDate(m.lastSeen) : 'Offline')),
-      Api.local && !m.isNas && m.online ? h('button', { class: 'btn sm', onclick: async () => {
-        if (await confirmBox(`Make “${m.name}” the NAS?`, 'That device must accept. Then all files are copied to it and it takes over as the only NAS. Keep both devices open during the transfer.', 'Make NAS')) NODE.appoint(m.deviceId);
-      } }, 'Make NAS') : null))));
+      Api.local && !m.isNas ? h('div', { class: 'row', style: 'gap:6px;flex-wrap:nowrap' },
+        m.online ? h('button', { class: 'btn sm', onclick: async () => {
+          if (await confirmBox(`Make “${m.name}” the NAS?`, 'That device must accept. Then all files are copied to it and it takes over as the only NAS. Keep both devices open during the transfer.', 'Make NAS')) NODE.appoint(m.deviceId);
+        } }, 'Make NAS') : null,
+        h('button', { class: 'btn sm danger', onclick: async () => {
+          if (await confirmBox(`Remove “${m.name}”?`, `It’s taken off this list${m.online ? ' and logged out' : ''}. Files it uploaded stay on the NAS. It can log in again with the group password and will reappear here.`, 'Remove', true)) NODE.removeMember(m.deviceId);
+        } }, 'Remove')) : null))));
 }
 
 function BackgroundSetting() {
