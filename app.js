@@ -812,6 +812,7 @@ function QueueRow(q) {
 
 /* ---------- Download ---------- */
 let filter = 'all';
+const collapsed = new Set(); // uploader groups the user has folded away
 function DownloadView() {
   const chip = (k, label) => h('button', { class: 'chip ' + (filter === k ? 'active' : ''), onclick: () => { filter = k; emit('filter'); } }, label);
   return [
@@ -829,12 +830,32 @@ function DownloadView() {
           all.length ? null : h('button', { class: 'btn primary', onclick: () => go('upload') }, 'Upload something'));
       }
       const total = all.reduce((a, f) => a + f.size, 0);
+      // Group by uploader. Use each device's current name from the member list (it may have been renamed).
+      const names = new Map();
+      try { for (const m of await Api.members()) names.set(m.deviceId, m.name); } catch {}
+      const groups = new Map();
+      for (const f of files) { // files are newest first, so each group's first file is its latest upload
+        if (!groups.has(f.uploaderId)) groups.set(f.uploaderId, { id: f.uploaderId, name: names.get(f.uploaderId) || f.uploader || 'Unknown', files: [] });
+        groups.get(f.uploaderId).files.push(f);
+      }
+      const ordered = [...groups.values()].sort((a, b) => (b.id === ME.id) - (a.id === ME.id) || b.files[0].date - a.files[0].date);
+      const tile = (f) => h('button', { class: 'tile', onclick: () => openFile(f) },
+        f.thumb ? h('img', { src: f.thumb, alt: f.name, loading: 'lazy' }) : h('div', { class: 'ph' }, iconOf(f.type)),
+        kindOf(f.type) === 'video' ? h('span', { class: 'vid' }, '▶ video') : null,
+        h('span', { class: 'cap' }, f.name));
       return [
-        h('p', { class: 'small muted' }, `${files.length} of ${all.length} files · ${fmtSize(total)} on the NAS`),
-        h('div', { class: 'grid' }, files.map((f) => h('button', { class: 'tile', onclick: () => openFile(f) },
-          f.thumb ? h('img', { src: f.thumb, alt: f.name, loading: 'lazy' }) : h('div', { class: 'ph' }, iconOf(f.type)),
-          kindOf(f.type) === 'video' ? h('span', { class: 'vid' }, '▶ video') : null,
-          h('span', { class: 'cap' }, f.name)))),
+        h('p', { class: 'small muted' }, `${files.length} of ${all.length} files · ${fmtSize(total)} on the NAS · ${ordered.length} ${ordered.length === 1 ? 'person' : 'people'}`),
+        ...ordered.map((g) => {
+          const det = h('details', { class: 'group', open: !collapsed.has(g.id) },
+            h('summary', {},
+              h('span', { class: 'avatar' }, g.name.trim()[0]?.toUpperCase() || '?'),
+              h('span', { class: 'grow' }, h('strong', {}, g.name), g.id === ME.id ? h('span', { class: 'muted' }, ' (you)') : null,
+                h('div', { class: 'small muted' }, `${g.files.length} file${g.files.length === 1 ? '' : 's'} · ${fmtSize(g.files.reduce((a, f) => a + f.size, 0))} · latest ${fmtDate(g.files[0].date)}`)),
+              h('span', { class: 'chev' }, '›')),
+            h('div', { class: 'grid' }, g.files.map(tile)));
+          det.addEventListener('toggle', () => { det.open ? collapsed.delete(g.id) : collapsed.add(g.id); });
+          return det;
+        }),
       ];
     }),
   ];
