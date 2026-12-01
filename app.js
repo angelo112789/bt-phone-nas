@@ -8,14 +8,16 @@
  *  - The device appointed as NAS stores files in its browser storage (IndexedDB).
  *  - Members connect to the NAS phone directly with WebRTC data channels (encrypted,
  *    peer-to-peer). A public PeerJS server is only used to introduce the two phones.
- *  - Pairing works like Bluetooth pairing: both screens show the same 6-digit code and
- *    the NAS owner taps Accept. Only paired devices can upload or download.
+ *  - Any device that unlocks with the group password joins the NAS automatically.
+ *  - Only one NAS exists: the first device to set itself up claims the NAS's network
+ *    address, every device that has seen it remembers it, and NAS_LOCKED in config.js
+ *    makes that global. After that, only the NAS can hand over the role.
  */
 (() => {
 'use strict';
 
 const CFG = Object.assign({
-  APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', PEER_OPTIONS: {}, ICE_SERVERS: null,
+  APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_LOCKED: false, NAS_EPOCH: 1, PEER_OPTIONS: {}, ICE_SERVERS: null,
 }, window.NAS_CONFIG || {});
 
 const CHUNK = 64 * 1024;     // bytes per transfer chunk
@@ -102,11 +104,14 @@ async function keysFromRaw(b) {
   };
 }
 const hmac = async (str) => hex(await crypto.subtle.sign('HMAC', KEYS.authKey, enc.encode(str)));
-async function pairCode(nonce, deviceId) {
-  const n = parseInt((await hmac('pair:' + nonce + ':' + deviceId)).slice(0, 8), 16) % 1e6;
-  const s = String(n).padStart(6, '0');
-  return s.slice(0, 3) + ' ' + s.slice(3);
-}
+/* What this device knows about the group's NAS. Once known, no other device may set itself up as NAS. */
+const NasInfo = {
+  read() {
+    try { const v = JSON.parse(LS.get('nasInfo') || 'null'); return v && v.epoch === String(CFG.NAS_EPOCH) ? v : null; } catch { return null; }
+  },
+  write(deviceId, name) { LS.set('nasInfo', JSON.stringify({ deviceId, name, epoch: String(CFG.NAS_EPOCH) })); },
+  get configured() { return !!CFG.NAS_LOCKED || !!this.read(); },
+};
 
 /* =========================================================================
  * This device
@@ -178,14 +183,18 @@ function peerOpts() {
  * NAS server — runs on the device appointed as NAS storage
  * ========================================================================= */
 class NasServer {
-  constructor({ claimRetries = 0 } = {}) {
-    this.conns = new Set(); this.pending = new Map(); this.members = [];
+  constructor({ claimRetries = 0, onSetupConflict = null } = {}) {
+    this.conns = new Set(); this.members = [];
     this.status = 'starting'; this.claimRetries = claimRetries;
-    this.autoAccept = LS.get('autoAccept') === '1';
+    this.onSetupConflict = onSetupConflict; // first-time setup: someone else got there first
   }
   setStatus(s) { this.status = s; emit('status'); }
 
   async start() {
+    // Drop devices we haven't heard from in 20s (phone lost signal, app killed…).
+    this.sweepT = setInterval(() => {
+      for (const c of [...this.conns]) if (Date.now() - (c.heard || 0) > 20000) { try { c.conn.close(); } catch {} this.drop(c); }
+    }, 5000);
     this.members = (await DB.get('kv', 'members')) || [];
     if (!this.members.some((m) => m.deviceId === ME.id)) this.members.unshift({ deviceId: ME.id, name: ME.name, pairedAt: Date.now() });
     await this.saveMembers();
@@ -196,13 +205,14 @@ class NasServer {
     if (this.stopped) return;
     this.setStatus('starting');
     const p = this.peer = new Peer(KEYS.nasId, peerOpts());
-    p.on('open', () => { this.everOnline = true; this.setStatus('online'); });
+    p.on('open', () => { this.everOnline = true; NasInfo.write(ME.id, ME.name); this.setStatus('online'); });
     p.on('connection', (c) => this.accept(c));
     p.on('disconnected', () => { if (!this.stopped) { this.setStatus('reconnecting'); this.heal(2000); } });
     p.on('error', (e) => {
       if (this.stopped) return;
       if (e.type === 'unavailable-id') {
         p.destroy();
+        if (this.onSetupConflict && !this.everOnline) { this.onSetupConflict(); return; }
         // After a reconnect the signalling server may still hold our old session for a moment.
         const limit = this.everOnline ? Math.max(this.claimRetries, 10) : this.claimRetries;
         if (attempt < limit) { this.setStatus('reconnecting'); setTimeout(() => this.open(attempt + 1), 3000); }
@@ -221,7 +231,7 @@ class NasServer {
     }, ms);
   }
   wake() { if (this.peer && (this.peer.disconnected || this.peer.destroyed)) this.heal(0); }
-  stop() { this.stopped = true; clearTimeout(this.healT); this.peer?.destroy(); this.conns.clear(); }
+  stop() { this.stopped = true; clearTimeout(this.healT); clearInterval(this.sweepT); this.peer?.destroy(); this.conns.clear(); }
 
   saveMembers() { return DB.put('kv', this.members, 'members'); }
   memberList() {
@@ -244,42 +254,39 @@ class NasServer {
       this.conns.add(c);
       conn.send({ t: 'challenge', nonce: c.nonce, proof: await hmac('nas:' + String(md.cnonce || '')) });
     });
-    conn.on('data', (m) => this.onData(c, m).catch((e) => console.warn(e)));
+    c.heard = Date.now();
+    conn.on('data', (m) => { c.heard = Date.now(); this.onData(c, m).catch((e) => console.warn(e)); });
     conn.on('close', () => this.drop(c));
     conn.on('error', () => this.drop(c));
   }
   drop(c) {
     if (!this.conns.delete(c)) return;
     for (const id of c.uploads) Store.remove(id);
-    if (this.pending.get(c.deviceId) === c) { this.pending.delete(c.deviceId); emit('pending'); }
     if (c.member) this.membersChanged();
   }
   connFor(deviceId) { return [...this.conns].find((c) => c.authed && c.deviceId === deviceId); }
 
   async onData(c, m) {
     if (!m || typeof m !== 'object') return;
+    if (m.t === 'ping') { if (c.conn.open) c.conn.send({ t: 'pong' }); return; }
     if (m.t === 'auth') {
       const expect = await hmac('client:' + c.nonce + ':' + c.deviceId);
       if (!c.deviceId || m.mac !== expect) {
         c.conn.send({ t: 'denied' }); setTimeout(() => c.conn.close(), 500); return;
       }
       c.authed = true;
-      c.code = await pairCode(c.nonce, c.deviceId);
-      const mem = this.members.find((x) => x.deviceId === c.deviceId);
-      if (mem) this.welcome(c, mem); else c.conn.send({ t: 'unpaired' });
+      // Knowing the password is enough: new devices join automatically.
+      let mem = this.members.find((x) => x.deviceId === c.deviceId);
+      if (!mem) {
+        mem = { deviceId: c.deviceId, name: c.name, pairedAt: Date.now() };
+        this.members.push(mem);
+        toast(`📲 ${c.name} joined the NAS`);
+      }
+      this.welcome(c, mem);
       return;
     }
     if (!c.authed) return;
 
-    if (m.t === 'pair-request') {
-      if (c.member) return;
-      if (this.autoAccept) { this.approve(c.deviceId); return; }
-      this.pending.set(c.deviceId, c);
-      c.conn.send({ t: 'pair-wait', code: c.code });
-      emit('pending');
-      toast(`📲 ${c.name} wants to pair — code ${c.code}`);
-      return;
-    }
     if (m.t === 'rename' && c.member) {
       c.name = String(m.name || '').slice(0, 40) || c.name;
       const mem = this.members.find((x) => x.deviceId === c.deviceId);
@@ -335,7 +342,7 @@ class NasServer {
         if (f.uploaderId !== c.deviceId) throw new Error('Only the uploader or the NAS phone can delete this');
         await Store.remove(f.id); this.changed(); return true;
       }
-      case 'export': if (!c.appointed) throw new Error('Not appointed'); return { members: this.members, autoAccept: this.autoAccept };
+      case 'export': if (!c.appointed) throw new Error('Not appointed'); return { members: this.members };
       case 'handover': if (!c.appointed) throw new Error('Not appointed'); return true;
       default: throw new Error('Unknown request');
     }
@@ -344,29 +351,7 @@ class NasServer {
   welcome(c, mem) {
     c.member = true; mem.name = c.name; mem.lastSeen = Date.now();
     this.saveMembers();
-    c.conn.send({ t: 'welcome', nasName: ME.name });
-    this.membersChanged();
-  }
-  async approve(deviceId) {
-    const c = this.pending.get(deviceId) || this.connFor(deviceId);
-    this.pending.delete(deviceId); emit('pending');
-    if (!c || !c.conn.open) return toast('That device is no longer connected');
-    let mem = this.members.find((x) => x.deviceId === deviceId);
-    if (!mem) { mem = { deviceId, name: c.name, pairedAt: Date.now() }; this.members.push(mem); }
-    await this.saveMembers();
-    this.welcome(c, mem);
-    toast(`✅ ${c.name} paired`);
-  }
-  reject(deviceId) {
-    const c = this.pending.get(deviceId);
-    this.pending.delete(deviceId); emit('pending');
-    if (c?.conn.open) c.conn.send({ t: 'pair-rejected' });
-  }
-  async removeMember(deviceId) {
-    if (deviceId === ME.id) return;
-    this.members = this.members.filter((m) => m.deviceId !== deviceId);
-    await this.saveMembers();
-    for (const c of this.conns) if (c.deviceId === deviceId) { c.member = false; if (c.conn.open) c.conn.send({ t: 'removed' }); }
+    c.conn.send({ t: 'welcome', nasId: ME.id, nasName: ME.name });
     this.membersChanged();
   }
   appoint(deviceId) {
@@ -376,14 +361,13 @@ class NasServer {
     c.conn.send({ t: 'appoint', from: ME.name });
     toast(`Asked ${c.name} to become the NAS — confirm on that phone`);
   }
-  setAutoAccept(v) { this.autoAccept = v; LS.set('autoAccept', v ? '1' : '0'); }
 }
 
 /* =========================================================================
  * NAS client — runs on every member device
  * ========================================================================= */
 class NasClient {
-  constructor() { this.status = 'connecting'; this.pending = new Map(); this.seq = 0; this.code = null; this.nasName = ''; }
+  constructor() { this.status = 'connecting'; this.pending = new Map(); this.seq = 0; this.nasName = NasInfo.read()?.name || ''; }
   setStatus(s) { if (this.status !== s) { this.status = s; emit('status'); } }
   start() { this.open(); }
   open() {
@@ -420,11 +404,24 @@ class NasClient {
       reliable: true, serialization: 'binary', metadata: { deviceId: ME.id, name: ME.name, cnonce: this.cnonce },
     });
     const t = setTimeout(() => { if (!conn.open && this.conn === conn) { conn.close(); this.setStatus('offline'); this.retry(5000); } }, 20000);
-    conn.on('open', () => { clearTimeout(t); this.setStatus('auth'); });
-    conn.on('data', (m) => this.onData(m).catch((e) => console.warn(e)));
+    let heard = Date.now(); let tick = Date.now();
+    conn.on('open', () => {
+      clearTimeout(t); this.setStatus('auth'); heard = tick = Date.now();
+      // Heartbeat: notice within ~15s when the NAS vanishes without closing the link.
+      clearInterval(this.hb);
+      this.hb = setInterval(() => {
+        const now = Date.now();
+        if (now - tick > 12000) heard = now; // we were asleep (screen off), not the NAS: don't judge
+        tick = now;
+        if (now - heard > 15000) { try { conn.close(); } catch {} closed(); return; }
+        if (conn.open) conn.send({ t: 'ping' });
+      }, 5000);
+    });
+    conn.on('data', (m) => { heard = Date.now(); this.onData(m).catch((e) => console.warn(e)); });
     const closed = () => {
       clearTimeout(t);
       if (this.conn !== conn) return;
+      clearInterval(this.hb);
       this.conn = null; this.failAll('Lost connection to the NAS');
       if (!this.stopped && this.status !== 'denied') { this.setStatus('offline'); this.retry(3000); }
     };
@@ -440,13 +437,10 @@ class NasClient {
         return;
       }
       case 'denied': this.setStatus('denied'); return;
-      case 'unpaired': this.code = null; this.setStatus('unpaired'); return;
-      case 'pair-wait': this.code = m.code; this.setStatus('pairing'); return;
-      case 'pair-rejected': this.code = null; this.setStatus('unpaired'); toast('Pairing was rejected on the NAS'); return;
-      case 'welcome': this.nasName = m.nasName; this.code = null; this.setStatus('ready'); emit('files'); emit('members'); return;
-      case 'removed': this.setStatus('unpaired'); toast('This device was removed from the NAS'); return;
+      case 'welcome': this.nasName = m.nasName; NasInfo.write(m.nasId, m.nasName); this.setStatus('ready'); emit('files'); emit('members'); return;
       case 'changed': emit('files'); return;
       case 'members-changed': emit('members'); return;
+      case 'pong': return;
       case 'appoint': App.onAppoint(m); return;
       case 'res': {
         const p = this.pending.get(m.reqId);
@@ -465,7 +459,7 @@ class NasClient {
     });
   }
   failAll(msg) { for (const p of this.pending.values()) p.rej(new Error(msg)); this.pending.clear(); }
-  stop() { this.stopped = true; clearTimeout(this.rt); this.failAll('Stopped'); this.peer?.destroy(); }
+  stop() { this.stopped = true; clearTimeout(this.rt); clearInterval(this.hb); this.failAll('Stopped'); this.peer?.destroy(); }
 }
 
 /* =========================================================================
@@ -556,6 +550,66 @@ function downloadBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+/* Background mode: keeps the NAS running with the screen off.
+ * Phones freeze web pages when the screen turns off, unless the page is playing media.
+ * So we loop a near-silent audio track (±1 sample noise, which you can't hear). Android
+ * Chrome then keeps the page, its network and its WebRTC links alive, and shows a media
+ * notification. iOS gives web pages much less room: best-effort only. */
+const KeepAlive = {
+  audio: null, blocked: false,
+  get want() { return LS.get('bg') === '1'; },
+  set want(v) { LS.set('bg', v ? '1' : '0'); v ? this.resume(true) : this.stop(); },
+  get active() { return !!this.audio && !this.audio.paused; },
+  wavUrl() {
+    const rate = 8000; const n = rate * 2; const buf = new ArrayBuffer(44 + n * 2); const v = new DataView(buf);
+    const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+    v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.random() < 0.5 ? -1 : 1, true);
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  },
+  ensure() {
+    if (this.audio) return this.audio;
+    const a = this.audio = new Audio(this.wavUrl());
+    a.loop = true; a.preload = 'auto'; a.setAttribute('playsinline', '');
+    a.addEventListener('play', () => { this.blocked = false; this.session(); emit('bg'); });
+    // A call or another app interrupted us: try to pick up again.
+    a.addEventListener('pause', () => { emit('bg'); if (this.want && Api.local && !this.userPaused) setTimeout(() => this.resume(), 1500); });
+    return a;
+  },
+  session() {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: 'NAS is online', artist: CFG.APP_NAME + ' · serving files',
+        artwork: [{ src: new URL('icons/icon-512.png', BASE).href, sizes: '512x512', type: 'image/png' }],
+      });
+      navigator.mediaSession.playbackState = 'playing';
+      // Pausing from the notification / lock screen means "turn background mode off".
+      for (const act of ['pause', 'stop']) navigator.mediaSession.setActionHandler(act, () => { this.want = false; toast('Background mode turned off'); });
+    } catch {}
+  },
+  /* fromGesture: called inside a tap, so autoplay rules allow it. */
+  async resume(fromGesture) {
+    if (!this.want || !Api.local) return;
+    const a = this.ensure();
+    if (!a.paused) return;
+    this.userPaused = false;
+    try { await a.play(); this.blocked = false; }
+    catch { this.blocked = true; if (fromGesture) toast('Couldn’t start background audio on this browser'); }
+    emit('bg');
+  },
+  stop() {
+    this.userPaused = true; this.blocked = false;
+    if (this.audio) this.audio.pause();
+    try { navigator.mediaSession.playbackState = 'none'; } catch {}
+    emit('bg');
+  },
+};
+// Autoplay is blocked until the user taps the page: retry on the first tap anywhere.
+document.addEventListener('pointerdown', () => { if (KeepAlive.blocked) KeepAlive.resume(true); }, true);
+
 /* Keep the NAS screen awake (iOS 16.4+ / Android Chrome) */
 const Wake = {
   lock: null,
@@ -621,7 +675,7 @@ function fill(s) {
     else put(out);
   } catch (e) { console.error(e); put(h('p', { class: 'muted' }, '⚠️ ' + e.message)); }
 }
-for (const ev of ['status', 'files', 'members', 'pending', 'queue', 'filter', 'wake', 'install']) {
+for (const ev of ['status', 'files', 'members', 'queue', 'filter', 'wake', 'install', 'bg']) {
   on(ev, () => { for (const s of SECS) if (s.events.includes(ev)) fill(s); });
 }
 
@@ -649,11 +703,11 @@ function statusInfo() {
   const s = NODE.status;
   if (Api.local) return ({
     starting: ['Starting NAS…', 'warn'], online: ['NAS online', 'ok'], reconnecting: ['Reconnecting…', 'warn'],
-    conflict: ['Another NAS is active', 'bad'],
+    conflict: ['NAS address in use', 'bad'],
   })[s] || [s, ''];
   return ({
     connecting: ['Connecting…', 'warn'], offline: ['NAS offline', 'bad'], auth: ['Checking…', 'warn'],
-    unpaired: ['Not paired', 'warn'], pairing: ['Awaiting approval', 'warn'], ready: ['Connected', 'ok'],
+    ready: ['Connected', 'ok'],
     denied: ['Password mismatch', 'bad'], unsupported: ['Browser unsupported', 'bad'],
   })[s] || [s, ''];
 }
@@ -665,16 +719,16 @@ function notReadyCard() {
   const msg = {
     connecting: ['Connecting to the NAS…', 'Looking for the NAS phone.'],
     auth: ['Connecting to the NAS…', 'Checking the password.'],
-    offline: ['The NAS is offline', 'The NAS phone must have this app open (screen on). If nobody is NAS yet, appoint one in Settings.'],
-    unpaired: ['This device isn’t paired yet', 'Pair it with the NAS in Settings first.'],
-    pairing: ['Waiting for approval', `Confirm code ${NODE?.code || ''} on the NAS phone.`],
+    offline: NasInfo.configured
+      ? [`The NAS${NODE?.nasName ? ` (“${NODE.nasName}”)` : ''} is offline`, 'Uploads will wait and resume automatically once the NAS phone is back online.']
+      : ['No NAS set up yet', 'Pick one device to store the files: go to Settings → Use this device as NAS.'],
     denied: ['Password mismatch', 'The NAS uses a different group password.'],
     unsupported: ['Browser not supported', 'Use Safari on iPhone or Chrome on Android.'],
   }[s] || ['Not connected', ''];
   return h('div', { class: 'card center' },
-    h('div', { style: 'font-size:2.2rem' }, s === 'offline' ? '📴' : s === 'unpaired' || s === 'pairing' ? '🔗' : '⏳'),
+    h('div', { style: 'font-size:2.2rem' }, s === 'offline' ? (NasInfo.configured ? '📴' : '💾') : '⏳'),
     h('h2', {}, msg[0]), h('p', { class: 'muted' }, msg[1]),
-    ['offline', 'unpaired', 'pairing'].includes(s) ? h('button', { class: 'btn primary', onclick: () => go('settings') }, 'Open Settings') : null);
+    s === 'offline' && !NasInfo.configured ? h('button', { class: 'btn primary', onclick: () => go('settings') }, 'Open Settings') : null);
 }
 
 /* =========================================================================
@@ -696,19 +750,19 @@ function render() {
       h('h1', {}, h('img', { src: new URL('icons/icon-192.png', BASE).href, alt: '' }), CFG.APP_NAME),
       sec(['status'], statusPill, 'status-wrap')),
     h('main', {},
-      sec(['pending', 'status'], PairBanner),
+      sec(['bg', 'status'], BgBanner),
       ...[].concat(view())),
     h('nav', { class: 'tabbar' },
       tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), tab('settings', '⚙️', 'Settings')),
   );
 }
 
-function PairBanner() {
-  if (!Api.local || !NODE.pending.size || currentRoute() === 'settings') return null;
+function BgBanner() {
+  if (!Api.local || !KeepAlive.want || KeepAlive.active) return null;
   return h('div', { class: 'banner' },
-    h('span', { style: 'font-size:1.5rem' }, '📲'),
-    h('div', { class: 'grow' }, h('strong', {}, `${NODE.pending.size} pairing request${NODE.pending.size > 1 ? 's' : ''}`), h('div', { class: 'small muted' }, 'A phone wants to join the NAS.')),
-    h('button', { class: 'btn sm primary', onclick: () => go('settings') }, 'Review'));
+    h('span', { style: 'font-size:1.5rem' }, '🌙'),
+    h('div', { class: 'grow' }, h('strong', {}, 'Background mode is paused'), h('div', { class: 'small muted' }, 'The NAS will go offline when the screen turns off.')),
+    h('button', { class: 'btn sm primary', onclick: () => KeepAlive.resume(true) }, 'Resume'));
 }
 
 /* ---------- Lock ---------- */
@@ -916,9 +970,8 @@ addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installProm
 function SettingsView() {
   return [
     sec(['status'], DeviceCard),
-    sec(['status', 'pending'], PairCard),
     sec(['members', 'status'], MembersCard),
-    sec(['status', 'files', 'wake'], StorageCard),
+    sec(['status', 'files', 'wake', 'bg'], StorageCard),
     sec(['install'], InstallCard),
     SecurityCard(),
   ];
@@ -940,44 +993,6 @@ function DeviceCard() {
     h('p', { class: 'small muted' }, 'Device ID ', h('span', { class: 'mono' }, ME.id.slice(0, 8)), ' · ', statusInfo()[0]));
 }
 
-function PairCard() {
-  const howTo = h('details', {},
-    h('summary', {}, 'How pairing works (and why not real Bluetooth)'),
-    h('p', { class: 'small muted' }, 'Pairing works like Bluetooth: the new phone asks to join and both screens show the same 6-digit code. Approve it on the NAS phone only if the codes match.'),
-    h('p', { class: 'small muted' }, 'Web pages can’t send files over Bluetooth — iPhone browsers have no Bluetooth access at all, and Android only reaches low-energy gadgets. Files go directly phone-to-phone over Wi-Fi or mobile data instead, encrypted with WebRTC. Both phones need internet access, and the NAS phone needs the app open.'),
-    h('p', { class: 'small muted' }, `Bluetooth API on this browser: ${'bluetooth' in navigator ? 'present (not needed)' : 'not available'}.`));
-
-  if (Api.local) {
-    const reqs = [...NODE.pending.values()];
-    return h('div', { class: 'card' },
-      h('h2', {}, 'Pair devices'),
-      h('p', { class: 'muted small' }, 'On the new phone: open this site, unlock with the group password, then go to Settings → Pair with NAS.'),
-      h('div', { class: 'btn-row' },
-        h('button', { class: 'btn', onclick: shareLink }, '🔗 Share app link')),
-      reqs.length ? h('div', { class: 'list' }, reqs.map((c) => h('div', { class: 'li' },
-        h('div', { class: 'grow' }, h('strong', {}, c.name), h('div', { class: 'mono', style: 'font-size:1.3rem;font-weight:700' }, c.code)),
-        h('button', { class: 'btn sm', onclick: () => NODE.reject(c.deviceId) }, 'Reject'),
-        h('button', { class: 'btn sm primary', onclick: () => NODE.approve(c.deviceId) }, 'Accept'))))
-        : h('p', { class: 'notice' }, 'No pairing requests right now.'),
-      h('label', { class: 'check' },
-        h('input', { type: 'checkbox', checked: NODE.autoAccept, onchange: (e) => NODE.setAutoAccept(e.target.checked) }),
-        h('span', {}, 'Auto-accept any device that knows the password')),
-      howTo);
-  }
-
-  const s = NODE?.status;
-  let body;
-  if (s === 'ready') body = h('p', { class: 'notice' }, `✅ Paired with NAS “${NODE.nasName}”.`);
-  else if (s === 'pairing') body = h('div', { class: 'card center', style: 'box-shadow:none' },
-    h('p', { class: 'muted' }, 'Check that the NAS phone shows this code, then tap Accept there:'),
-    h('div', { class: 'code-display' }, NODE.code));
-  else if (s === 'unpaired') body = [h('p', { class: 'muted small' }, 'The NAS is online. Ask to join it — the NAS owner will see a code to confirm.'),
-    h('button', { class: 'btn primary big', onclick: () => NODE.send({ t: 'pair-request' }) }, '🔗 Pair with NAS')];
-  else if (s === 'offline') body = h('p', { class: 'notice' }, 'No NAS found. Open the app on the NAS phone — or make this device the NAS below.');
-  else body = h('p', { class: 'notice' }, statusInfo()[0]);
-  return h('div', { class: 'card' }, h('h2', {}, 'Pair with NAS'), body, howTo);
-}
-
 async function shareLink() {
   const url = BASE;
   if (navigator.share) { try { await navigator.share({ title: CFG.APP_NAME, url }); return; } catch (e) { if (e.name === 'AbortError') return; } }
@@ -988,20 +1003,37 @@ async function MembersCard() {
   if (!Api.ready()) return null;
   const list = await Api.members();
   return h('div', { class: 'card' },
-    h('div', { class: 'row between' }, h('h2', {}, 'Paired devices'), h('span', { class: 'small muted' }, `${list.filter((m) => m.online).length}/${list.length} online`)),
-    Api.local ? h('p', { class: 'small muted' }, 'Tap “Make NAS” to move storage to another phone (it must be online). Files are copied over first.') : null,
+    h('div', { class: 'row between' }, h('h2', {}, 'Devices'), h('span', { class: 'small muted' }, `${list.filter((m) => m.online).length}/${list.length} online`)),
+    h('p', { class: 'small muted' }, 'Anyone who opens the app and enters the group password joins automatically.'),
+    h('button', { class: 'btn', onclick: shareLink }, '🔗 Share app link'),
+    Api.local ? h('p', { class: 'small muted' }, 'Only this NAS can hand its role to another device: tap “Make NAS” next to an online device. That device must accept, then every file is copied to it.') : null,
     h('div', { class: 'list' }, list.map((m) => h('div', { class: 'li' },
       h('span', { class: 'dot ' + (m.online ? 'on' : '') }),
       h('div', { class: 'grow' },
         h('div', {}, h('strong', {}, m.name), m.deviceId === ME.id ? h('span', { class: 'muted' }, ' (this device)') : null, ' ', m.isNas ? h('span', { class: 'badge' }, 'NAS') : null),
         h('div', { class: 'small muted' }, m.online ? 'Online' : m.lastSeen ? 'Last seen ' + fmtDate(m.lastSeen) : 'Offline')),
-      Api.local && !m.isNas ? h('div', { class: 'row', style: 'gap:6px' },
-        m.online ? h('button', { class: 'btn sm', onclick: async () => {
-          if (await confirmBox(`Make “${m.name}” the NAS?`, 'All files will be copied to that phone, then it takes over as NAS storage. Keep both phones open during the transfer.', 'Make NAS')) NODE.appoint(m.deviceId);
-        } }, 'Make NAS') : null,
-        h('button', { class: 'btn sm danger', onclick: async () => {
-          if (await confirmBox(`Remove “${m.name}”?`, 'It will need to pair again to access the NAS.', 'Remove', true)) NODE.removeMember(m.deviceId);
-        } }, 'Remove')) : null))));
+      Api.local && !m.isNas && m.online ? h('button', { class: 'btn sm', onclick: async () => {
+        if (await confirmBox(`Make “${m.name}” the NAS?`, 'That device must accept. Then all files are copied to it and it takes over as the only NAS. Keep both devices open during the transfer.', 'Make NAS')) NODE.appoint(m.deviceId);
+      } }, 'Make NAS') : null))));
+}
+
+function BackgroundSetting() {
+  const st = KeepAlive.active ? ['Active', 'ok'] : KeepAlive.want ? ['Paused', 'warn'] : ['Off', ''];
+  const tips = isIOS
+    ? [h('p', { class: 'notice' }, '⚠️ iPhone limits web apps heavily. Background mode may keep the NAS online for a while with the screen off, but iOS can still suspend it. For a NAS that’s always on, use an Android phone or keep this iPhone’s screen on (plugged in).')]
+    : [h('p', { class: 'small muted' }, 'Plays an inaudible audio loop so the phone keeps this app running with the screen off. Needs only Wi-Fi or mobile data. A “NAS is online” notification shows while it runs; pausing it there turns background mode off.'),
+       isAndroid ? h('details', {}, h('summary', {}, 'Android setup for best results'),
+         h('ol', { class: 'small', style: 'margin:0;padding-left:20px;display:grid;gap:4px' },
+           h('li', {}, 'Android Settings → Apps → Chrome → Battery → ', h('strong', {}, 'Unrestricted'), '.'),
+           h('li', {}, 'If you installed the app, do the same for “Phone NAS” in the app list.'),
+           h('li', {}, 'Keep the phone on a charger, and don’t swipe the app away from Recents.'),
+           h('li', {}, 'Turning the screen off is fine; closing the app is not.'))) : null];
+  return h('div', { style: 'display:grid;gap:8px' },
+    h('label', { class: 'check' },
+      h('input', { type: 'checkbox', checked: KeepAlive.want, onchange: (e) => { KeepAlive.want = e.target.checked; } }),
+      h('span', { class: 'grow' }, h('strong', {}, 'Background mode'), ' — stay online with the screen off'),
+      KeepAlive.want ? h('span', { class: 'pill ' + st[1] }, st[0]) : null),
+    ...tips);
 }
 
 async function StorageCard() {
@@ -1018,15 +1050,18 @@ async function StorageCard() {
       h('p', {}, `This device is the NAS · ${u.count} files · ${fmtSize(u.bytes)}`),
       meter,
       h('p', { class: 'small muted' }, persisted ? '🔒 Storage is persistent (won’t be auto-cleared).' : 'Storage may be cleared by the browser if space runs low. Installing to the home screen helps.'),
+      BackgroundSetting(),
       Wake.supported ? h('label', { class: 'check' },
         h('input', { type: 'checkbox', checked: Wake.want, onchange: (e) => { Wake.want = e.target.checked; } }),
-        h('span', {}, 'Keep screen awake while serving', Wake.lock ? h('span', { class: 'muted' }, ' (active)') : null)) : null,
-      h('p', { class: 'notice' }, 'Members can only reach the NAS while this app is open in the foreground. Phones pause web apps when locked — plug it in and keep the screen on.'),
-      NODE.status === 'conflict' ? h('div', { class: 'notice' }, '⚠️ Another device is already acting as NAS. Close the app on the other phone and retry, or switch this one to member. ',
+        h('span', {}, 'Keep screen awake while serving', Wake.lock ? h('span', { class: 'muted' }, ' (active)') : null, h('div', { class: 'small muted' }, 'The most reliable option, especially on iPhone.'))) : null,
+      NODE.status === 'conflict' ? h('div', { class: 'notice' }, '⚠️ The NAS network address is still taken (usually this phone’s previous session, which clears within a minute). ',
         h('button', { class: 'btn sm', onclick: () => NODE.open(0) }, 'Retry')) : null,
-      h('button', { class: 'btn danger', onclick: async () => {
-        if (await confirmBox('Stop being the NAS?', 'Members lose access until a device becomes NAS again. Files stay stored on this phone. To move storage instead, use “Make NAS” on a paired device.', 'Stop', true)) App.becomeMember();
-      } }, 'Stop being NAS'));
+      CFG.NAS_LOCKED ? h('p', { class: 'small muted' }, '🔐 NAS is locked in config.js: no other device can set itself up as NAS.') : h('div', { class: 'notice', style: 'display:grid;gap:8px' },
+        h('strong', {}, '🔐 Last setup step: lock this NAS'),
+        h('span', {}, 'Devices that have connected once already know this phone is the NAS. To stop a brand-new device from setting itself up as NAS while this phone is offline, add this line to config.js and push it to GitHub:'),
+        h('pre', { class: 'code' }, 'NAS_LOCKED: true,'),
+        h('button', { class: 'btn sm', onclick: () => navigator.clipboard?.writeText('NAS_LOCKED: true,').then(() => toast('Copied')) }, 'Copy')),
+      h('p', { class: 'small muted' }, 'To move storage to another device, use “Make NAS” in the Devices list.'));
   }
 
   const s = NODE?.status;
@@ -1034,11 +1069,12 @@ async function StorageCard() {
   return h('div', { class: 'card' },
     h('h2', {}, 'NAS storage'),
     s === 'ready' ? h('p', {}, `Files are stored on “${NODE.nasName}”.`) : null,
-    s === 'ready' ? h('p', { class: 'small muted' }, 'To move storage to another phone, open Settings on the current NAS and tap “Make NAS” next to the device.') : null,
-    s === 'offline' || s === 'denied' ? [
-      h('p', { class: 'muted small' }, 'No NAS is online. You can make this device the NAS storage. If a NAS already exists, open the app there instead — only one NAS can be active.'),
+    s !== 'ready' && NasInfo.configured ? h('p', {}, `The NAS${NODE?.nasName ? ` “${NODE.nasName}”` : ''} is offline right now.`) : null,
+    NasInfo.configured ? h('p', { class: 'small muted' }, 'Only the NAS itself can hand the role to another device (Settings → Devices → Make NAS on the NAS).') : null,
+    s === 'offline' && !NasInfo.configured ? [
+      h('p', { class: 'muted small' }, 'No NAS has been set up for this group yet. Choose one device to store everyone’s files — ideally an Android phone that can stay plugged in. Only one device can ever be the NAS.'),
       h('button', { class: 'btn primary', onclick: async () => {
-        if (await confirmBox('Use this device as NAS storage?', 'Files uploaded by members will be stored on this phone. It must keep the app open for others to connect.', 'Become NAS')) App.becomeNas();
+        if (await confirmBox('Use this device as the NAS?', 'Everyone’s uploads will be stored on this device. It needs the app open (Background mode helps) for others to connect. After this, only this device can hand the role to another.', 'Become NAS')) App.becomeNas({ setup: true });
       } }, '💾 Use this device as NAS'),
     ] : null,
     local.count ? h('div', { class: 'row between' },
@@ -1105,32 +1141,40 @@ const App = {
     sessionStorage.setItem('nas.keys', keys.raw);
     LS.set('keys', remember ? keys.raw : null);
     if (typeof Peer === 'undefined') { toast('Networking library failed to load'); }
-    if (LS.get('role') === 'nas') await this.becomeNas({ quiet: true }); else this.becomeMember(null, true);
+    let role = LS.get('role');
+    // The NAS was reset (NAS_EPOCH changed in config.js) while this device was the NAS: step down.
+    if (role === 'nas' && LS.get('nasInfo') && NasInfo.read()?.deviceId !== ME.id) role = 'member';
+    if (role === 'nas') await this.becomeNas({ quiet: true }); else this.becomeMember(null, true);
     render();
   },
-  async becomeNas({ claimRetries = 0, quiet = false } = {}) {
+  async becomeNas({ claimRetries = 0, quiet = false, setup = false } = {}) {
+    if (setup && NasInfo.configured) { toast('A NAS is already set up for this group'); return; }
     NODE?.stop();
     LS.set('role', 'nas');
-    NODE = new NasServer({ claimRetries });
+    NODE = new NasServer({
+      claimRetries,
+      onSetupConflict: setup ? () => { this.becomeMember(); toast('Another device has just become the NAS', 5000); } : null,
+    });
     await NODE.start();
     navigator.storage?.persist?.().catch(() => {});
     Wake.apply();
+    KeepAlive.resume();
     if (!quiet) { toast('💾 This device is now the NAS'); }
-    ['status', 'files', 'members', 'pending'].forEach(emit);
+    ['status', 'files', 'members'].forEach(emit);
   },
   becomeMember(reason, quiet) {
     NODE?.stop();
     LS.set('role', 'member');
     NODE = new NasClient(); NODE.start();
-    Wake.apply();
+    Wake.apply(); KeepAlive.stop();
     if (reason === 'handover') toast('Storage handed over — this device is now a member');
-    if (!quiet) ['status', 'files', 'members', 'pending'].forEach(emit);
+    if (!quiet) ['status', 'files', 'members'].forEach(emit);
   },
   lock(forget) {
     NODE?.stop(); NODE = null; KEYS = null;
     sessionStorage.removeItem('nas.keys');
     if (forget) LS.set('keys', null);
-    Wake.apply(); render();
+    Wake.apply(); KeepAlive.stop(); render();
   },
 
   /* A member was asked to take over as NAS storage. */
@@ -1173,7 +1217,6 @@ const App = {
       }
       const exp = await client.rpc('export');
       await DB.put('kv', exp.members, 'members');
-      LS.set('autoAccept', exp.autoAccept ? '1' : '0');
       txt.textContent = 'Taking over…';
       await client.rpc('handover');
       await this.becomeNas({ claimRetries: 30, quiet: true });
@@ -1189,7 +1232,7 @@ const App = {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { NODE?.wake?.(); Wake.apply(); }
+  if (document.visibilityState === 'visible') { NODE?.wake?.(); Wake.apply(); KeepAlive.resume(); }
 });
 addEventListener('online', () => NODE?.wake?.());
 

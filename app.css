@@ -123,7 +123,6 @@ label.check input { width: 20px; height: 20px; accent-color: var(--accent); }
 .progress { height: 6px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
 .progress > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .15s; }
 
-.code-display { font: 700 2.4rem/1 ui-monospace, Menlo, monospace; letter-spacing: .12em; padding: 14px 18px; border-radius: 14px; background: var(--surface-2); }
 
 /* ---------- lock ---------- */
 .lock { min-height: 100vh; display: grid; place-items: center; padding: calc(var(--safe-top) + 24px) 20px calc(var(--safe-bottom) + 24px); }
