@@ -202,3 +202,4 @@ html, body { overflow-x: hidden; }
 .top-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .topbar .logout { min-height: 32px; padding: 4px 10px; white-space: nowrap; color: var(--muted); border-color: var(--line); }
 @media (max-width: 380px) { .topbar h1 { font-size: 1rem; } .topbar .logout { font-size: 0; padding: 4px 9px; } .topbar .logout::before { content: "⏻"; font-size: 1rem; } }
+.addr { text-align: center; margin: 6px 0 0; }

@@ -818,7 +818,8 @@ function render() {
         h('div', { class: 'grow' }, h('strong', {}, 'The NAS is running in another window on this phone'),
           h('div', { class: 'small muted' }, 'This window is connected to it. Open the other one (the installed app or another tab) for NAS settings — or close it and this window takes over.'))) : null),
       sec(['bg', 'status'], BgBanner),
-      ...[].concat(view())),
+      ...[].concat(view()),
+      sec(['status'], AddressFooter)),
     sec(['status'], () => [tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), canSettings() ? tab('settings', '⚙️', 'Settings') : null], 'tabbar'),
   );
 }
@@ -833,6 +834,16 @@ async function logout() {
   history.replaceState({}, '', new URL('upload/', BASE).href); // land on Upload after the next login
   App.lock(true);
   toast('Logged out');
+}
+
+/* Short, comparable code for this group's NAS address. Same code on two phones = same NAS. */
+const nasCode = () => (KEYS ? (KEYS.nasId.slice(6, 10) + '-' + KEYS.nasId.slice(-4)).toUpperCase() : '');
+function AddressFooter() {
+  const who = Api.local ? (NODE?.status === 'online' ? 'served by this device' : statusInfo()[0].toLowerCase())
+    : NODE?.secondary ? 'served by another window on this device'
+    : Api.ready() ? `served by “${NODE.nasName}”` : statusInfo()[0].toLowerCase();
+  return h('p', { class: 'addr small muted' }, 'NAS address ', h('span', { class: 'mono' }, nasCode()), ' · ', who,
+    h('br'), 'Every phone in your group should show this same code.');
 }
 
 function BgBanner() {
@@ -1141,6 +1152,7 @@ async function StorageCard() {
     return h('div', { class: 'card' },
       h('div', { class: 'row between' }, h('h2', {}, 'NAS storage'), statusPill()),
       h('p', {}, `This device is the NAS · ${u.count} files · ${fmtSize(u.bytes)}`),
+      h('p', { class: 'small muted' }, 'NAS address ', h('strong', { class: 'mono' }, nasCode()), ' — every phone in the group shows this code at the bottom of the page. A phone with a different code is using a different password or an old config, so it’s in a separate group with its own NAS.'),
       meter,
       h('p', { class: 'small muted' }, persisted ? '🔒 Storage is persistent (won’t be auto-cleared).' : 'Storage may be cleared by the browser if space runs low. Installing to the home screen helps.'),
       BackgroundSetting(),
