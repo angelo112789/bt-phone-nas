@@ -1,6 +1,6 @@
 /*
  * Phone NAS — a password-protected, static (GitHub Pages) web app that turns one phone
- * into shared storage for a group of paired phones.
+ * into shared storage for a group of phones that share one password.
  *
  * How it works
  *  - The group password is stretched with PBKDF2 into: a verifier (checked at the lock
@@ -304,7 +304,7 @@ class NasServer {
   }
 
   async rpc(c, m) {
-    if (!c.member) throw new Error('This device is not paired');
+    if (!c.member) throw new Error('This device is not signed in to the NAS');
     switch (m.t) {
       case 'list': return Store.list();
       case 'members': return this.memberList();
@@ -407,6 +407,10 @@ class NasClient {
     let heard = Date.now(); let tick = Date.now();
     conn.on('open', () => {
       clearTimeout(t); this.setStatus('auth'); heard = tick = Date.now();
+      // Safety net: if the NAS hasn't let us in within 10s (e.g. a message lost while it was
+      // restarting), drop this link and dial again instead of waiting forever.
+      clearTimeout(this.authT);
+      this.authT = setTimeout(() => { if (this.conn === conn && this.status === 'auth') { try { conn.close(); } catch {} closed(); } }, 10000);
       // Heartbeat: notice within ~15s when the NAS vanishes without closing the link.
       clearInterval(this.hb);
       this.hb = setInterval(() => {
@@ -421,7 +425,7 @@ class NasClient {
     const closed = () => {
       clearTimeout(t);
       if (this.conn !== conn) return;
-      clearInterval(this.hb);
+      clearInterval(this.hb); clearTimeout(this.authT);
       this.conn = null; this.failAll('Lost connection to the NAS');
       if (!this.stopped && this.status !== 'denied') { this.setStatus('offline'); this.retry(3000); }
     };
@@ -459,7 +463,7 @@ class NasClient {
     });
   }
   failAll(msg) { for (const p of this.pending.values()) p.rej(new Error(msg)); this.pending.clear(); }
-  stop() { this.stopped = true; clearTimeout(this.rt); clearInterval(this.hb); this.failAll('Stopped'); this.peer?.destroy(); }
+  stop() { this.stopped = true; clearTimeout(this.rt); clearInterval(this.hb); clearTimeout(this.authT); this.failAll('Stopped'); this.peer?.destroy(); }
 }
 
 /* =========================================================================
@@ -662,17 +666,25 @@ function confirmBox(title, body, okLabel = 'OK', danger = false) {
 
 /* Sections re-render themselves when their events fire. */
 let SECS = [];
-function sec(events, fn, cls = 'sec') {
-  const s = { el: h('div', { class: cls }), fn, events, tok: 0 };
+/* loading: optional () => node shown while an async section loads for the first time.
+ * On later refreshes the old content stays, dimmed, until the new content arrives. */
+function sec(events, fn, cls = 'sec', loading = null) {
+  const s = { el: h('div', { class: cls }), fn, events, tok: 0, loading };
   SECS.push(s); fill(s); return s.el;
 }
 function fill(s) {
   const tok = ++s.tok;
-  const put = (v) => { if (s.tok === tok) s.el.replaceChildren(...[].concat(v).filter((x) => x != null && x !== false)); };
+  const put = (v) => {
+    if (s.tok !== tok) return;
+    s.el.classList.remove('refreshing');
+    s.el.replaceChildren(...[].concat(v).filter((x) => x != null && x !== false));
+  };
   try {
     const out = s.fn();
-    if (out instanceof Promise) out.then(put).catch((e) => put(h('p', { class: 'muted' }, '⚠️ ' + e.message)));
-    else put(out);
+    if (out instanceof Promise) {
+      if (s.loading) { if (s.el.childElementCount && !s.el.querySelector('.loader')) s.el.classList.add('refreshing'); else s.el.replaceChildren(s.loading()); }
+      out.then(put).catch((e) => put(h('p', { class: 'muted' }, '⚠️ ' + e.message)));
+    } else put(out);
   } catch (e) { console.error(e); put(h('p', { class: 'muted' }, '⚠️ ' + e.message)); }
 }
 for (const ev of ['status', 'files', 'members', 'queue', 'filter', 'wake', 'install', 'bg']) {
@@ -713,6 +725,14 @@ function statusInfo() {
 }
 const statusPill = () => { const [t, c] = statusInfo(); return h('span', { class: 'pill ' + c }, t); };
 
+/* Spinner card. slowHint replaces the subtitle if we're still waiting after 8s. */
+function Loader(title, sub, slowHint) {
+  const subEl = h('p', { class: 'muted small' }, sub);
+  const el = h('div', { class: 'card center loader' }, h('div', { class: 'spinner', role: 'status', 'aria-label': 'Loading' }), h('h2', {}, title), subEl);
+  if (slowHint) setTimeout(() => { if (el.isConnected) subEl.textContent = slowHint; }, 8000);
+  return el;
+}
+
 function notReadyCard() {
   if (Api.ready()) return null;
   const s = NODE?.status;
@@ -725,6 +745,10 @@ function notReadyCard() {
     denied: ['Password mismatch', 'The NAS uses a different group password.'],
     unsupported: ['Browser not supported', 'Use Safari on iPhone or Chrome on Android.'],
   }[s] || ['Not connected', ''];
+  if (s === 'connecting' || s === 'auth') {
+    return Loader(msg[0], s === 'auth' ? 'Found the NAS phone — checking the password…' : 'Reaching the NAS phone over the internet…',
+      'Still trying… The NAS phone needs the app open (or Background mode on) and an internet connection.');
+  }
   return h('div', { class: 'card center' },
     h('div', { style: 'font-size:2.2rem' }, s === 'offline' ? (NasInfo.configured ? '📴' : '💾') : '⏳'),
     h('h2', {}, msg[0]), h('p', { class: 'muted' }, msg[1]),
@@ -756,12 +780,26 @@ function render() {
   app.replaceChildren(
     h('header', { class: 'topbar' },
       h('h1', {}, h('img', { src: new URL('icons/icon-192.png', BASE).href, alt: '' }), CFG.APP_NAME),
-      sec(['status'], statusPill, 'status-wrap')),
+      h('div', { class: 'top-actions' },
+        sec(['status'], statusPill, 'status-wrap'),
+        h('button', { class: 'btn sm ghost logout', onclick: logout, 'aria-label': 'Log out' }, '⏻ Log out'))),
     h('main', {},
       sec(['bg', 'status'], BgBanner),
       ...[].concat(view())),
     sec(['status'], () => [tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), canSettings() ? tab('settings', '⚙️', 'Settings') : null], 'tabbar'),
   );
+}
+
+async function logout() {
+  const nas = Api.local;
+  const ok = await confirmBox('Log out?',
+    nas ? 'This device is the NAS: while it’s logged out, nobody can upload or download. Your files stay saved on this device, and logging back in brings the NAS online again.'
+        : 'You’ll need the group password to log in again.',
+    'Log out', nas);
+  if (!ok) return;
+  history.replaceState({}, '', new URL('upload/', BASE).href); // land on Upload after the next login
+  App.lock(true);
+  toast('Logged out');
 }
 
 function BgBanner() {
@@ -795,7 +833,7 @@ function LockView() {
   },
     h('img', { class: 'logo', src: new URL('icons/icon-192.png', BASE).href, alt: '' }),
     h('h1', {}, CFG.APP_NAME),
-    h('p', { class: 'muted' }, 'Private photo & video sharing for paired phones.'),
+    h('p', { class: 'muted' }, 'Private photo & video sharing for your group.'),
     pw, h('label', { class: 'check', style: 'justify-content:center' }, remember, 'Remember on this device'),
     btn, err,
     !CFG.PASSWORD_VERIFIER ? h('p', { class: 'notice' }, '⚠️ No PASSWORD_VERIFIER set in config.js — any password unlocks (each password is its own group).') : null,
@@ -832,7 +870,7 @@ function UploadView() {
     h('input', { type: 'file', class: 'vh', multiple: true, accept, onchange: (e) => { enqueue([...e.target.files]); e.target.value = ''; } }));
   const drop = h('div', { class: 'card drop' },
     h('h2', {}, 'Upload to the NAS'),
-    h('p', { class: 'muted' }, 'Everyone paired with the NAS can see and download what you upload.'),
+    h('p', { class: 'muted' }, 'Everyone in your group can see and download what you upload.'),
     h('div', { class: 'btn-row' }, picker('📷 Photos & Videos', 'image/*,video/*', true), picker('📄 Other files', undefined, false)));
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('drag'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
@@ -883,7 +921,9 @@ function DownloadView() {
       h('button', { class: 'btn sm ghost', onclick: () => emit('files'), 'aria-label': 'Refresh' }, '↻')) : null),
     sec(['files', 'filter', 'status'], async () => {
       if (!Api.ready()) return null;
-      const all = await Api.list();
+      const all = Api.local ? await Api.list() : await withTimeout(Api.list(), 60000).catch((e) => {
+        throw new Error(e.message === 'timeout' ? 'The NAS phone didn’t answer in time. Tap ↻ to try again.' : e.message);
+      });
       const files = all.filter((f) => filter === 'all' || (filter === 'mine' ? f.uploaderId === ME.id : kindOf(f.type) === filter));
       if (!files.length) {
         return h('div', { class: 'card empty' }, h('div', { style: 'font-size:2.4rem' }, '🗂️'),
@@ -918,7 +958,8 @@ function DownloadView() {
           return det;
         }),
       ];
-    }),
+    }, 'sec', () => Loader('Loading files from the NAS phone…', 'Getting the file list and thumbnails.',
+      'The NAS phone is slow to answer — it may be on a weak connection or asleep. Still trying…')),
   ];
 }
 
@@ -926,6 +967,9 @@ function openFile(f) {
   let blob = null; let url = null;
   const canDelete = Api.local || f.uploaderId === ME.id;
   const preview = h('div', { class: 'preview' }, f.thumb ? h('img', { src: f.thumb, alt: '' }) : h('div', { class: 'ph' }, iconOf(f.type)));
+  const ovPct = h('div', { class: 'pct' }, '0%'); const ovSub = h('div', { class: 'small' }, '');
+  const overlay = h('div', { class: 'preview-loading' }, h('div', { class: 'spinner light' }), ovPct, ovSub);
+  const loading = (on) => { if (on) preview.append(overlay); else overlay.remove(); };
   const bar = h('i'); const prog = h('div', { class: 'progress', style: 'display:none' }, bar);
   const actions = h('div', { class: 'btn-row' });
   const status = h('p', { class: 'small muted', style: 'text-align:center' });
@@ -940,16 +984,25 @@ function openFile(f) {
     status.textContent = isIOS ? 'Tip: “Save Image” / “Save Video” puts it in your Photos.' : '';
   };
   async function fetchIt() {
-    actions.replaceChildren(); prog.style.display = ''; status.textContent = 'Downloading…'; ov.locked = true;
+    actions.replaceChildren(); prog.style.display = ''; ov.locked = true;
+    const from = Api.local ? 'this phone' : 'the NAS phone';
+    status.textContent = `Loading from ${from}…`; ovPct.textContent = '0%'; ovSub.textContent = `Loading from ${from}…`; loading(true);
+    const slow = setTimeout(() => { if (ovPct.textContent === '0%') ovSub.textContent = 'Waiting for the NAS phone to respond…'; }, 6000);
     try {
-      blob = await Api.download(f, (p) => { bar.style.width = (p * 100).toFixed(1) + '%'; status.textContent = `Downloading… ${Math.round(p * 100)}%`; });
+      blob = await Api.download(f, (p) => {
+        const pct = Math.round(p * 100) + '%';
+        bar.style.width = (p * 100).toFixed(1) + '%'; ovPct.textContent = pct;
+        ovSub.textContent = `${fmtSize(Math.min(f.size, p * f.size))} of ${fmtSize(f.size)}`;
+        status.textContent = `Loading from ${from}… ${pct}`;
+      });
+      clearTimeout(slow); loading(false);
       url = URL.createObjectURL(blob);
       const k = kindOf(f.type);
       if (k === 'photo') preview.replaceChildren(h('img', { src: url, alt: f.name }));
       else if (k === 'video') preview.replaceChildren(h('video', { src: url, controls: true, playsInline: true, playsinline: true }));
       prog.style.display = 'none';
       showSave();
-    } catch (e) { status.textContent = '⚠️ ' + e.message; prog.style.display = 'none'; showGet(); }
+    } catch (e) { clearTimeout(slow); loading(false); status.textContent = '⚠️ ' + e.message; prog.style.display = 'none'; showGet(); }
     ov.locked = false;
   }
 
@@ -1097,7 +1150,7 @@ async function StorageCard() {
 function InstallCard() {
   let body;
   if (isStandalone()) body = h('p', { class: 'notice' }, '✅ Running from the home screen.');
-  else if (isIOS) body = h('p', { class: 'small' }, 'In Safari tap the Share button ', h('strong', {}, '⬆︎'), ', then ', h('strong', {}, 'Add to Home Screen'), '. Open the app from the new icon, then unlock and pair there (the home-screen app has its own storage).');
+  else if (isIOS) body = h('p', { class: 'small' }, 'In Safari tap the Share button ', h('strong', {}, '⬆︎'), ', then ', h('strong', {}, 'Add to Home Screen'), '. Open the app from the new icon, then log in there (the home-screen app has its own storage).');
   else if (installPrompt) body = h('button', { class: 'btn primary', onclick: async () => { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; emit('install'); } }, '📲 Install app');
   else body = h('p', { class: 'small' }, isAndroid ? 'In Chrome open the ⋮ menu → “Add to Home screen” / “Install app”.' : 'Use your browser menu to install or add this page to your home screen.');
   return h('div', { class: 'card' }, h('h2', {}, 'Home screen'), body);
@@ -1113,7 +1166,7 @@ function SecurityCard() {
       h('button', { class: 'btn danger', onclick: () => App.lock(true) }, 'Forget password')),
     h('details', {},
       h('summary', {}, 'Generate a new password verifier'),
-      h('p', { class: 'small muted' }, 'Changing the password creates a new group: put the verifier in config.js, push to GitHub, then every phone unlocks with the new password and pairs again. The NAS keeps its files.'),
+      h('p', { class: 'small muted' }, 'Changing the password creates a new group: put the verifier in config.js, push to GitHub, then every phone logs in with the new password and joins again. The NAS keeps its files.'),
       h('div', { class: 'row' }, h('div', { class: 'grow' }, npw),
         h('button', { class: 'btn', onclick: async () => {
           if (npw.value.length < 10) { toast('Use at least 10 characters'); return; }
