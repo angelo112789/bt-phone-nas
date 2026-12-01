@@ -203,3 +203,14 @@ html, body { overflow-x: hidden; }
 .topbar .logout { min-height: 32px; padding: 4px 10px; white-space: nowrap; color: var(--muted); border-color: var(--line); }
 @media (max-width: 380px) { .topbar h1 { font-size: 1rem; } .topbar .logout { font-size: 0; padding: 4px 9px; } .topbar .logout::before { content: "⏻"; font-size: 1rem; } }
 .addr { text-align: center; margin: 6px 0 0; }
+
+/* ---------- storage location ---------- */
+.kvs { display: grid; gap: 6px; font-size: .88rem; }
+.kv { display: grid; grid-template-columns: 84px 1fr; gap: 10px; align-items: baseline; }
+.kv > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.path { font-size: .78rem; background: var(--surface-2); padding: 2px 6px; border-radius: 6px; }
+.tree-list { display: grid; gap: 2px; font-size: .78rem; background: var(--surface-2); border-radius: 10px; padding: 10px; overflow-x: auto; }
+.tree-row { display: flex; justify-content: space-between; gap: 12px; white-space: pre; }
+.tree-row > span:first-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tree-row.root { font-weight: 700; }
+.tree-row > .muted { flex: none; }

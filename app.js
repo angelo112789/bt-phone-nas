@@ -156,6 +156,7 @@ const DB = {
   put: (s, v, k) => DB.tx(s, 'readwrite', (o) => (k === undefined ? o.put(v) : o.put(v, k))),
   all: (s) => DB.tx(s, 'readonly', (o) => o.getAll()),
   del: (s, k) => DB.tx(s, 'readwrite', (o) => o.delete(k)),
+  count: (s) => DB.tx(s, 'readonly', (o) => o.count()),
 };
 const ck = (id, seq) => id + ':' + String(seq).padStart(8, '0');
 
@@ -1093,6 +1094,7 @@ function SettingsView() {
     sec(['status'], DeviceCard),
     sec(['members', 'status'], MembersCard),
     sec(['status', 'files', 'wake', 'bg'], StorageCard),
+    sec(['files', 'members'], StorageLocationCard),
     sec(['install'], InstallCard),
     SecurityCard(),
   ];
@@ -1159,6 +1161,68 @@ function BackgroundSetting() {
       h('span', { class: 'grow' }, h('strong', {}, 'Background mode'), ' — stay online with the screen off'),
       KeepAlive.want ? h('span', { class: 'pill ' + st[1] }, st[0]) : null),
     ...tips);
+}
+
+/* Where the NAS keeps files: the browser's IndexedDB, not a normal folder. */
+function storageWhere() {
+  const ua = navigator.userAgent;
+  const host = `${location.protocol.replace(':', '')}_${location.hostname}_${location.port || 0}.indexeddb.leveldb`;
+  const app = isStandalone() ? 'home-screen app' : 'browser tab';
+  if (isIOS) return {
+    browser: `Safari / WebKit on ${/iPad/.test(ua) ? 'iPad' : 'iPhone'} (${app})`,
+    path: isStandalone()
+      ? 'Inside this home-screen app’s own private data (separate from Safari)'
+      : 'Inside Safari’s private website data → WebsiteData/IndexedDB',
+  };
+  const chromeLike = /Chrome|CriOS|Chromium|Edg/.test(ua) && !/SamsungBrowser|Firefox/.test(ua);
+  if (isAndroid && chromeLike) return {
+    browser: `Chrome on Android (${app}; the installed app shares Chrome’s storage)`,
+    path: `/data/data/com.android.chrome/app_chrome/Default/IndexedDB/${host}`,
+  };
+  if (/Macintosh/.test(ua) && chromeLike) return { browser: 'Chrome on Mac', path: `~/Library/Application Support/Google/Chrome/Default/IndexedDB/${host}` };
+  if (/Windows/.test(ua) && chromeLike) return { browser: 'Chrome on Windows', path: `%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\IndexedDB\\${host}` };
+  return { browser: navigator.userAgentData?.brands?.map((b) => b.brand).find((b) => !/Not.?A.?Brand/i.test(b)) || 'This browser', path: 'Inside the browser’s private website data (IndexedDB)' };
+}
+
+async function StorageLocationCard() {
+  if (!Api.local) return null;
+  const [files, chunkCount, members] = [await Store.list(), await DB.count('chunks'), NODE.memberList()];
+  const names = new Map(members.map((m) => [m.deviceId, m.name]));
+  const where = storageWhere();
+  const total = files.reduce((a, f) => a + f.size, 0);
+
+  // Folder-style listing: one "folder" per uploader.
+  const groups = new Map();
+  for (const f of files) {
+    const who = names.get(f.uploaderId) || f.uploader || 'Unknown';
+    if (!groups.has(who)) groups.set(who, []);
+    groups.get(who).push(f);
+  }
+  const rows = [h('div', { class: 'tree-row root' }, h('span', {}, '🗄️ bt-phone-nas/'), h('span', { class: 'muted' }, `${files.length} files · ${fmtSize(total)}`))];
+  const g = [...groups.entries()];
+  g.forEach(([who, list], gi) => {
+    const lastG = gi === g.length - 1;
+    rows.push(h('div', { class: 'tree-row' }, h('span', {}, (lastG ? '└─ ' : '├─ ') + '📁 ' + who + '/'),
+      h('span', { class: 'muted' }, `${list.length} · ${fmtSize(list.reduce((a, f) => a + f.size, 0))}`)));
+    list.forEach((f, i) => rows.push(h('div', { class: 'tree-row file' },
+      h('span', {}, (lastG ? '   ' : '│  ') + (i === list.length - 1 ? '└─ ' : '├─ ') + iconOf(f.type) + ' ' + f.name),
+      h('span', { class: 'muted' }, `${fmtSize(f.size)} · ${fmtDate(f.date)}`))));
+  });
+
+  const kv = (k, v) => h('div', { class: 'kv' }, h('span', { class: 'muted' }, k), h('span', {}, v));
+  return h('div', { class: 'card' },
+    h('h2', {}, 'Where files are stored'),
+    h('p', { class: 'small muted' }, 'The NAS keeps uploads inside this browser’s built-in database (IndexedDB), not in a normal folder — so they don’t appear in Gallery, Photos or Files. To get a photo out, open it in Download and tap Save.'),
+    h('div', { class: 'kvs' },
+      kv('Device', ME.name),
+      kv('Browser', where.browser),
+      kv('Site', location.origin + new URL(BASE).pathname),
+      kv('Database', 'bt-phone-nas'),
+      kv('Tables', `files (${files.length} entries) · chunks (${chunkCount} × up to 64 KB)`),
+      kv('On disk', h('span', { class: 'mono path' }, where.path))),
+    h('p', { class: 'notice small' }, '⚠️ Clearing this browser’s site data (or uninstalling the browser/app) deletes everything stored here.'),
+    files.length ? h('details', { class: 'tree' }, h('summary', {}, `Browse stored files (${files.length})`), h('div', { class: 'tree-list mono' }, rows))
+      : h('p', { class: 'small muted' }, 'No files stored yet.'));
 }
 
 async function StorageCard() {
