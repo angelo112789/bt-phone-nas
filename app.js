@@ -345,7 +345,8 @@ class NasServer {
       case 'delete': {
         const f = await DB.get('files', String(m.id));
         if (!f) return true;
-        if (f.uploaderId !== c.deviceId) throw new Error('Only the uploader or the NAS phone can delete this');
+        // Members may delete only their own uploads. The NAS device itself (incl. its other windows) may delete anything.
+        if (f.uploaderId !== c.deviceId && c.deviceId !== ME.id) throw new Error('Only the person who uploaded this (or the NAS phone) can delete it');
         await Store.remove(f.id); this.changed(); return true;
       }
       case 'export': if (!c.appointed) throw new Error('Not appointed'); return { members: this.members };
@@ -1034,7 +1035,8 @@ function DownloadView() {
 
 function openFile(f) {
   let blob = null; let url = null;
-  const canDelete = Api.local || f.uploaderId === ME.id;
+  // Members: only their own uploads. NAS device (any window on it): everything.
+  const canDelete = Api.local || f.uploaderId === ME.id || NasInfo.read()?.deviceId === ME.id;
   const preview = h('div', { class: 'preview' }, f.thumb ? h('img', { src: f.thumb, alt: '' }) : h('div', { class: 'ph' }, iconOf(f.type)));
   const ovPct = h('div', { class: 'pct' }, '0%'); const ovSub = h('div', { class: 'small' }, '');
   const overlay = h('div', { class: 'preview-loading' }, h('div', { class: 'spinner light' }), ovPct, ovSub);
