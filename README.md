@@ -30,8 +30,6 @@ A password-protected web app, hosted free on GitHub Pages, that turns one phone 
 
 > iPhone: the home-screen app keeps its own storage, separate from Safari. Pair from the home-screen app, not from a Safari tab.
 
-> **Sharing the link in Messenger/Facebook/Instagram:** their built-in browser keeps old copies and disconnects when you leave the chat. The app shows a banner there, asking people to open it in Chrome (Android) or Safari (iPhone) and add it to the home screen.
-
 ## Releasing a change
 
 Bump the same number in three places: `APP_VERSION` in `app.js`, `"v"` in `version.json`, and `VERSION` in `sw.js`. Then push. Members' phones notice within a few minutes, or when the app is reopened, and reload themselves. The NAS never reloads by itself; it shows an **Update** button instead. Every phone shows its version at the bottom of each page.

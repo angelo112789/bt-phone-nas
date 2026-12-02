@@ -833,7 +833,6 @@ function render() {
         sec(['status'], statusPill, 'status-wrap'),
         h('button', { class: 'btn sm ghost logout', onclick: logout, 'aria-label': 'Log out' }, '⏻ Log out'))),
     h('main', {},
-      InAppBanner(),
       sec(['status', 'queue'], UpdateBanner),
       sec(['status'], () => NODE?.secondary ? h('div', { class: 'banner' },
         h('span', { style: 'font-size:1.5rem' }, '🪟'),
@@ -892,24 +891,6 @@ const Update = {
   },
 };
 
-/* ---------- Messenger / Facebook / Instagram in-app browsers ---------- */
-const IN_APP = /FBAN|FBAV|FB_IAB|FBIOS|Messenger|Instagram|Line\/|MicroMessenger|TikTok|Snapchat/i.test(navigator.userAgent);
-const IS_ANDROID = /Android/i.test(navigator.userAgent);
-function InAppBanner() {
-  if (!IN_APP) return null;
-  const u = new URL(location.href);
-  const chrome = `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=https;package=com.android.chrome;end`;
-  return h('div', { class: 'banner' },
-    h('span', { style: 'font-size:1.5rem' }, '⚠️'),
-    h('div', { class: 'grow' },
-      h('strong', {}, 'You opened this inside Messenger'),
-      h('div', { class: 'small muted' }, IS_ANDROID
-        ? 'Messenger’s browser can show an old version and can’t stay connected. Open it in Chrome, then add it to your home screen.'
-        : 'Messenger’s browser can show an old version and can’t stay connected. Tap ••• (top right) → “Open in Safari”, then Share → “Add to Home Screen”.')),
-    IS_ANDROID ? h('a', { class: 'btn sm primary', href: chrome }, 'Open in Chrome')
-      : h('button', { class: 'btn sm', onclick: () => navigator.clipboard?.writeText(location.href).then(() => toast('Link copied — paste it in Safari')) }, 'Copy link'));
-}
-
 function UpdateBanner() {
   if (!Update.newer) return null;
   return h('div', { class: 'banner' },
@@ -957,7 +938,7 @@ function LockView() {
     !CFG.PASSWORD_VERIFIER ? h('p', { class: 'notice' }, '⚠️ No PASSWORD_VERIFIER set in config.js — any password unlocks (each password is its own group).') : null,
   );
   setTimeout(() => pw.focus(), 50);
-  return h('div', { class: 'lock' }, InAppBanner(), form);
+  return h('div', { class: 'lock' }, form);
 }
 
 /* ---------- Upload ---------- */
