@@ -20,6 +20,7 @@ const CFG = Object.assign({
   APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_LOCKED: false, NAS_EPOCH: 1, PEER_OPTIONS: {}, ICE_SERVERS: null,
 }, window.NAS_CONFIG || {});
 
+const APP_VERSION = 14;      // bump together with version.json and sw.js VERSION on every release
 const CHUNK = 64 * 1024;     // bytes per transfer chunk
 const WINDOW = 8;            // chunks in flight
 const BASE = new URL(document.baseURI).href; // captured before any pushState
@@ -832,6 +833,8 @@ function render() {
         sec(['status'], statusPill, 'status-wrap'),
         h('button', { class: 'btn sm ghost logout', onclick: logout, 'aria-label': 'Log out' }, '⏻ Log out'))),
     h('main', {},
+      InAppBanner(),
+      sec(['status', 'queue'], UpdateBanner),
       sec(['status'], () => NODE?.secondary ? h('div', { class: 'banner' },
         h('span', { style: 'font-size:1.5rem' }, '🪟'),
         h('div', { class: 'grow' }, h('strong', {}, 'The NAS is running in another window on this phone'),
@@ -862,7 +865,59 @@ function AddressFooter() {
     : NODE?.secondary ? 'served by another window on this device'
     : Api.ready() ? `served by “${NODE.nasName}”` : statusInfo()[0].toLowerCase();
   return h('p', { class: 'addr small muted' }, 'NAS address ', h('span', { class: 'mono' }, nasCode()), ' · ', who,
-    h('br'), 'Every phone in your group should show this same code.');
+    h('br'), 'Every phone in your group should show this same code.',
+    h('br'), `App version ${APP_VERSION}`, Update.newer ? ' · update available' : '');
+}
+
+/* ---------- Auto-update: phones always run the newest version pushed to GitHub ---------- */
+const Update = {
+  newer: 0,
+  async check() {
+    if (location.protocol !== 'https:') return;
+    let v = 0;
+    try { v = (await (await fetch(new URL('version.json?t=' + Date.now(), BASE), { cache: 'no-store' })).json()).v | 0; } catch { return; }
+    if (v <= APP_VERSION) return;
+    this.newer = v; emit('status');
+    // Never reload the NAS by itself (it would drop members and stop Background mode) or mid-upload.
+    if (queueRunning || Api.local || NODE?.secondary || sessionStorage.getItem('nas.updTried') === String(v)) return; // banner instead of reloading
+    this.apply(v);
+  },
+  async apply(v = this.newer) {
+    sessionStorage.setItem('nas.updTried', String(v));
+    // Refresh the browser's HTTP cache (GitHub Pages caches for 10 min) and the service worker first.
+    const files = ['', 'upload/', 'download/', 'settings/', 'app.js', 'app.css', 'config.js', 'sw.js'];
+    await Promise.all(files.map((f) => fetch(new URL(f, BASE), { cache: 'reload' }).catch(() => {})));
+    try { await (await navigator.serviceWorker?.getRegistration())?.update(); } catch {}
+    location.reload();
+  },
+};
+
+/* ---------- Messenger / Facebook / Instagram in-app browsers ---------- */
+const IN_APP = /FBAN|FBAV|FB_IAB|FBIOS|Messenger|Instagram|Line\/|MicroMessenger|TikTok|Snapchat/i.test(navigator.userAgent);
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+function InAppBanner() {
+  if (!IN_APP) return null;
+  const u = new URL(location.href);
+  const chrome = `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=https;package=com.android.chrome;end`;
+  return h('div', { class: 'banner' },
+    h('span', { style: 'font-size:1.5rem' }, '⚠️'),
+    h('div', { class: 'grow' },
+      h('strong', {}, 'You opened this inside Messenger'),
+      h('div', { class: 'small muted' }, IS_ANDROID
+        ? 'Messenger’s browser can show an old version and can’t stay connected. Open it in Chrome, then add it to your home screen.'
+        : 'Messenger’s browser can show an old version and can’t stay connected. Tap ••• (top right) → “Open in Safari”, then Share → “Add to Home Screen”.')),
+    IS_ANDROID ? h('a', { class: 'btn sm primary', href: chrome }, 'Open in Chrome')
+      : h('button', { class: 'btn sm', onclick: () => navigator.clipboard?.writeText(location.href).then(() => toast('Link copied — paste it in Safari')) }, 'Copy link'));
+}
+
+function UpdateBanner() {
+  if (!Update.newer) return null;
+  return h('div', { class: 'banner' },
+    h('span', { style: 'font-size:1.5rem' }, '✨'),
+    h('div', { class: 'grow' }, h('strong', {}, 'A new version is available'),
+      h('div', { class: 'small muted' }, Api.local ? 'Tap Update when nobody is uploading — the NAS is offline for a few seconds while it reloads.'
+        : queueRunning ? 'It installs when your uploads finish, or tap Update now.' : 'Tap Update to load it.')),
+    h('button', { class: 'btn sm primary', onclick: () => Update.apply() }, 'Update'));
 }
 
 function BgBanner() {
@@ -902,7 +957,7 @@ function LockView() {
     !CFG.PASSWORD_VERIFIER ? h('p', { class: 'notice' }, '⚠️ No PASSWORD_VERIFIER set in config.js — any password unlocks (each password is its own group).') : null,
   );
   setTimeout(() => pw.focus(), 50);
-  return h('div', { class: 'lock' }, form);
+  return h('div', { class: 'lock' }, InAppBanner(), form);
 }
 
 /* ---------- Upload ---------- */
@@ -924,7 +979,7 @@ async function runQueue() {
       } catch (e) { item.state = 'error'; item.error = e.message; }
       emit('queue');
     }
-  } finally { queueRunning = false; }
+  } finally { queueRunning = false; Update.check(); }
 }
 on('status', () => runQueue());
 
@@ -1446,9 +1501,11 @@ const App = {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { NODE?.wake?.(); Wake.apply(); KeepAlive.resume(); }
+  if (document.visibilityState === 'visible') { NODE?.wake?.(); Wake.apply(); KeepAlive.resume(); Update.check(); }
 });
+setInterval(() => Update.check(), 5 * 60 * 1000);
 addEventListener('online', () => NODE?.wake?.());
 
 App.boot();
+Update.check();
 })();

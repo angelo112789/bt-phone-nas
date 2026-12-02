@@ -1,5 +1,5 @@
 /* Service worker: makes the home-screen app open instantly and work offline (UI shell only). */
-const VERSION = 'phone-nas-v13';
+const VERSION = 'phone-nas-v14';
 const SHELL = [
   './', 'upload/', 'download/', 'settings/',
   'app.js', 'app.css', 'config.js', 'vendor/peerjs.min.js', 'manifest.webmanifest',
@@ -19,11 +19,14 @@ self.addEventListener('activate', (e) => {
 });
 
 // Network first (so pushes to GitHub Pages show up right away), cache as offline fallback.
+// 'no-cache' revalidates with GitHub instead of trusting the browser's 10-minute HTTP cache.
+const fresh = (req) => { try { return fetch(req, { cache: req.cache === 'no-store' ? 'no-store' : 'no-cache' }); } catch { return fetch(req); } };
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  if (new URL(req.url).pathname.endsWith('/version.json')) return; // always straight from the network
   e.respondWith(
-    fetch(req)
+    fresh(req)
       .then((res) => {
         if (res.ok) {
           const copy = res.clone();
