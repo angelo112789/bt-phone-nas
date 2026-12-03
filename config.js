@@ -16,5 +16,5 @@ window.NAS_CONFIG = {
 
   // Public HTTPS address of the NAS computer (the Mac/laptop running server/nas_server.py),
   // e.g. its Tailscale Funnel address: 'https://my-mac.tail1234.ts.net'
-  NAS_URL: 'http://angelos-macbook-air.tail72162f.ts.net/',
+  NAS_URL: 'https://angelos-macbook-air.tail72162f.ts.net',
 };
