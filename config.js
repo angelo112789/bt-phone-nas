@@ -27,12 +27,18 @@ window.NAS_CONFIG = {
   // PEER_OPTIONS: { host: 'peer.example.com', port: 443, path: '/', secure: true },
 
   // Relay (TURN) server: needed for phones on MOBILE DATA (and some strict Wi-Fi) to reach the NAS.
-  // Without one, those phones show "Can't reach NAS". These are your metered.ca (free plan) credentials.
+  // Without one, those phones show "Can't reach NAS". These are your ExpressTURN
+  // and metered.ca (free plan) credentials.
   // This file is public, so anyone could use your relay quota. Stay on the free plan so nobody can
   // run up a bill. If the quota runs out or you reset the credentials, paste the new ones here.
   ICE_SERVERS: [
     { urls: 'stun:stun.relay.metered.ca:80' },
     { urls: 'stun:stun.l.google.com:19302' },
+    // ExpressTURN free (1000 GB/month) works but is throttled to ~7 KB/s (a 5 MB photo ≈ 12 min),
+    // so it's switched off. Remove the // on the next two lines to use it.
+    // { urls: 'turn:free.expressturn.com:3478',               username: '000000002111629139', credential: 'n9qpoYZolxqgStjF6Rn7NJSa6sk=' },
+    // { urls: 'turn:free.expressturn.com:3478?transport=tcp', username: '000000002111629139', credential: 'n9qpoYZolxqgStjF6Rn7NJSa6sk=' },
+    // Metered (fast)
     { urls: 'turn:global.relay.metered.ca:80',                username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
     { urls: 'turn:global.relay.metered.ca:80?transport=tcp',  username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
     { urls: 'turn:global.relay.metered.ca:443',               username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
