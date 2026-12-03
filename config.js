@@ -27,14 +27,15 @@ window.NAS_CONFIG = {
   // PEER_OPTIONS: { host: 'peer.example.com', port: 443, path: '/', secure: true },
 
   // Relay (TURN) server: needed for phones on MOBILE DATA (and some strict Wi-Fi) to reach the NAS.
-  // Without one, those phones show "Can't reach NAS". PeerJS's free public relay no longer works.
-  // Get free TURN credentials (e.g. metered.ca → TURN Server → free plan → "Show ICE servers"),
-  // then uncomment and paste them below. Note: this file is public, so anyone could use your
-  // relay quota. Keep the free plan so nobody can run up a bill.
-  // ICE_SERVERS: [
-  //   { urls: 'stun:stun.l.google.com:19302' },
-  //   { urls: 'turn:YOUR-TURN-HOST:80',                username: 'USERNAME', credential: 'PASSWORD' },
-  //   { urls: 'turn:YOUR-TURN-HOST:443?transport=tcp', username: 'USERNAME', credential: 'PASSWORD' },
-  //   { urls: 'turns:YOUR-TURN-HOST:443',              username: 'USERNAME', credential: 'PASSWORD' },
-  // ],
+  // Without one, those phones show "Can't reach NAS". These are your metered.ca (free plan) credentials.
+  // This file is public, so anyone could use your relay quota. Stay on the free plan so nobody can
+  // run up a bill. If the quota runs out or you reset the credentials, paste the new ones here.
+  ICE_SERVERS: [
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'turn:global.relay.metered.ca:80',                username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
+    { urls: 'turn:global.relay.metered.ca:80?transport=tcp',  username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
+    { urls: 'turn:global.relay.metered.ca:443',               username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
+    { urls: 'turns:global.relay.metered.ca:443?transport=tcp', username: 'b5d5c0ab39172ff428c573f7', credential: 'narG3Fj5b9XiwK3G' },
+  ],
 };
