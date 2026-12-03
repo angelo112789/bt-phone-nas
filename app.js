@@ -17,7 +17,7 @@ const CFG = Object.assign({
   APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_URL: '',
 }, window.NAS_CONFIG || {});
 
-const APP_VERSION = 17;           // bump together with version.json and sw.js VERSION on every release
+const APP_VERSION = 18;           // bump together with version.json and sw.js VERSION on every release
 const NAS = String(CFG.NAS_URL || '').trim().replace(/\/+$/, '');
 const CHUNK = 4 * 1024 * 1024;    // upload chunk size
 const PARALLEL = 3;               // chunks in flight
@@ -145,7 +145,15 @@ const Nas = {
       throw new Error(e.name === 'AbortError' ? 'The NAS didn’t answer in time' : 'Can’t reach the NAS');
     } finally { clearTimeout(to); }
     let data = null; try { data = await r.json(); } catch {}
-    if (r.status === 401) { this.setStatus('denied'); throw new Error('Password mismatch'); }
+    if (r.status === 401) {
+      // Often an old cached config.js (other group/password): fetch a fresh copy and reload, once per session.
+      if (!sessionStorage.getItem('nas.cfgReload')) {
+        sessionStorage.setItem('nas.cfgReload', '1');
+        await Promise.all(['config.js', 'app.js', '', 'upload/', 'download/', 'settings/'].map((f) => fetch(new URL(f, BASE), { cache: 'reload' }).catch(() => {})));
+        location.reload();
+      }
+      this.setStatus('denied'); throw new Error('Password mismatch');
+    }
     if (r.status === 403 && data?.error === 'removed') {
       App.lock(true); toast('This device was removed from the NAS. Log in again to rejoin.', 6000); throw new Error('Removed');
     }
