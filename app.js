@@ -17,7 +17,7 @@ const CFG = Object.assign({
   APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_URL: '',
 }, window.NAS_CONFIG || {});
 
-const APP_VERSION = 18;           // bump together with version.json and sw.js VERSION on every release
+const APP_VERSION = 19;           // bump together with version.json and sw.js VERSION on every release
 const NAS = String(CFG.NAS_URL || '').trim().replace(/\/+$/, '');
 const CHUNK = 4 * 1024 * 1024;    // upload chunk size
 const PARALLEL = 3;               // chunks in flight
@@ -173,7 +173,8 @@ const Nas = {
       const adminChanged = !!this.info?.admin !== !!i.admin;
       this.info = i; this.setStatus('ready');
       if (changed) { emit('files'); emit('members'); }
-      if (adminChanged) emit('members');
+      LS.set('admin', i.admin ? '1' : null);
+      if (adminChanged) { emit('members'); emit('status'); }
     } catch {} finally { this.polling = false; }
   },
   async start(fresh) {
@@ -193,7 +194,7 @@ const Nas = {
  * ========================================================================= */
 const Api = {
   ready: () => Nas.status === 'ready',
-  isAdmin: () => !!Nas.info?.admin,
+  isAdmin: () => (Nas.info ? !!Nas.info.admin : LS.get('admin') === '1'), // remembered until the NAS confirms
   list: () => Nas.req('GET', '/api/files'),
   members: () => Nas.req('GET', '/api/members'),
   async remove(id) { await Nas.req('DELETE', '/api/files/' + encodeURIComponent(id)); Nas.poll(); },
@@ -469,7 +470,9 @@ function render() {
   SECS = [];
   const app = document.getElementById('app');
   if (!KEYS) { app.replaceChildren(LockView()); return; }
-  const route = currentRoute();
+  let route = currentRoute();
+  // Settings is for admin devices only (those that entered the NAS admin code).
+  if (route === 'settings' && !Api.isAdmin()) { route = 'upload'; history.replaceState({}, '', new URL('upload/', BASE).href); }
   const view = { upload: UploadView, download: DownloadView, settings: SettingsView }[route];
   const tab = (r, ico, label) => h('a', {
     href: new URL(r + '/', BASE).href, class: r === route ? 'active' : '',
@@ -486,7 +489,7 @@ function render() {
       sec(['status', 'queue'], UpdateBanner),
       ...[].concat(view()),
       sec(['status'], AddressFooter)),
-    h('nav', { class: 'tabbar' }, tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), tab('settings', '⚙️', 'Settings')),
+    sec(['status'], () => [tab('upload', '⬆️', 'Upload'), tab('download', '🗂️', 'Download'), Api.isAdmin() ? tab('settings', '⚙️', 'Settings') : null], 'tabbar'),
   );
 }
 
@@ -500,11 +503,32 @@ async function logout() {
   toast('Logged out');
 }
 
+on('status', () => { if (KEYS && currentRoute() === 'settings' && !Api.isAdmin()) go('upload'); });
+
+function adminLogin() {
+  const code = h('input', { type: 'text', placeholder: 'Admin code', autocomplete: 'off', autocapitalize: 'characters', maxlength: 16 });
+  const err = h('p', { class: 'err' });
+  modal((close) => [
+    h('h2', {}, 'Admin'),
+    h('p', { class: 'muted' }, 'Admins get Settings: devices, storage and the NAS folder, and can delete anyone’s files. The admin code is shown on the NAS computer (installer output, or the top of ~/PhoneNAS/.nas/server.log).'),
+    code, err,
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn', onclick: close }, 'Cancel'),
+      h('button', { class: 'btn primary', onclick: async () => {
+        err.textContent = '';
+        try { await Nas.req('POST', '/api/admin', { code: code.value }); await Nas.poll(); close(); toast('🛡️ This device is now an admin'); go('settings'); }
+        catch (e) { err.textContent = e.message; }
+      } }, 'Unlock')),
+  ]);
+  setTimeout(() => code.focus(), 50);
+}
+
 function AddressFooter() {
   const host = NAS ? new URL(NAS).host : 'not set';
   return h('p', { class: 'addr small muted' }, 'NAS ', h('span', { class: 'mono' }, host), ' · ', statusInfo()[0].toLowerCase(),
     Nas.info?.name ? ` · “${Nas.info.name}”` : '',
-    h('br'), `App version ${APP_VERSION}`, Update.newer ? ' · update available' : '');
+    h('br'), `App version ${APP_VERSION}`, Update.newer ? ' · update available' : '',
+    Api.ready() && !Api.isAdmin() ? [' · ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); adminLogin(); } }, 'Admin')] : null);
 }
 
 /* ---------- Auto-update: phones always run the newest version pushed to GitHub ---------- */
@@ -819,7 +843,6 @@ async function MembersCard() {
   if (!Api.ready()) return null;
   const list = await Api.members();
   const admin = Api.isAdmin();
-  const code = h('input', { type: 'text', placeholder: 'Admin code', autocomplete: 'off', autocapitalize: 'characters', maxlength: 16 });
   return h('div', { class: 'card' },
     h('div', { class: 'row between' }, h('h2', {}, 'Devices'), h('span', { class: 'small muted' }, `${list.filter((m) => m.online).length}/${list.length} online`)),
     h('p', { class: 'small muted' }, 'Anyone who opens the app and enters the group password joins automatically.'),
@@ -833,13 +856,7 @@ async function MembersCard() {
         if (!(await confirmBox(`Remove “${m.name}”?`, 'It’s taken off this list and logged out. Files it uploaded stay on the NAS. It can log in again with the group password and will reappear here.', 'Remove', true))) return;
         try { await Nas.req('DELETE', '/api/members/' + encodeURIComponent(m.deviceId)); emit('members'); toast(`Removed “${m.name}” — its files stay on the NAS`); } catch (e) { toast('⚠️ ' + e.message); }
       } }, 'Remove') : null))),
-    admin ? h('p', { class: 'small muted' }, '🛡️ This device is an admin: it can remove devices and delete anyone’s files.')
-      : h('details', {}, h('summary', {}, 'Admin'),
-        h('p', { class: 'small muted' }, 'Admins can remove devices and delete anyone’s files. The admin code is shown on the NAS computer when the server starts (and by the setup command).'),
-        h('div', { class: 'row' }, h('div', { class: 'grow' }, code),
-          h('button', { class: 'btn', onclick: async () => {
-            try { await Nas.req('POST', '/api/admin', { code: code.value }); await Nas.poll(); emit('members'); toast('🛡️ This device is now an admin'); } catch (e) { toast('⚠️ ' + e.message); }
-          } }, 'Unlock'))));
+    h('p', { class: 'small muted' }, '🛡️ Admin devices can open Settings, remove devices and delete anyone’s files.'));
 }
 
 /* One-time move of files stored on this phone when it was the old phone-NAS. */
@@ -946,7 +963,7 @@ const App = {
   lock(forget) {
     Nas.stop(); KEYS = null; Nas.status = 'locked'; Nas.info = null;
     sessionStorage.removeItem('nas.keys');
-    if (forget) LS.set('keys', null);
+    if (forget) { LS.set('keys', null); LS.set('admin', null); }
     render();
   },
 };

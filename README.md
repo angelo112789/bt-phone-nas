@@ -8,7 +8,7 @@ Files are stored on an **always-on Mac (or any laptop/PC)** as normal files in a
 |-------------|--------------|
 | `/upload`   | **Home page after login.** Pick photos, videos or any other files and send them to the NAS |
 | `/download` | Browse everything on the NAS, grouped by who uploaded it. Thumbnails, photo and video preview (videos stream), save to Photos/Files, delete your own uploads |
-| `/settings` | Device name, NAS storage and folder, devices list, admin, home-screen install, password tools |
+| `/settings` | **Admin devices only.** Device name, NAS storage and folder, devices list, home-screen install, password tools |
 
 ```
 Phone (app on GitHub Pages) ──HTTPS──▶ Tailscale Funnel ──▶ Mac: server/nas_server.py ──▶ ~/PhoneNAS/<person>/<file>
@@ -60,13 +60,14 @@ To stop the server and remove the auto-start, run `bash server/install.sh uninst
 
 ## Admin
 
-The admin code is printed by the installer and appears at the top of `~/PhoneNAS/.nas/server.log`. Enter it on your phone in **Settings → Devices → Admin**.
+The admin code is printed by the installer and appears at the top of `~/PhoneNAS/.nas/server.log`. To make a device an admin, tap **Admin** at the bottom of any page and enter the code.
 
 **Admins:**
+- get the **Settings** tab
 - can remove devices: they're logged out, their files stay, and they can log in again with the password
 - can delete anyone's files
 
-**Everyone else:** can delete only their own uploads.
+**Everyone else:** sees only Upload and Download, and can delete only their own uploads.
 
 ## Change the password
 
