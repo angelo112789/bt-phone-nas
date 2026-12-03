@@ -48,12 +48,13 @@ Go to **Settings → Security → Generate a new password verifier**, paste the 
   - After a reboot or app restart, the phone needs one tap in the app (a "Resume" banner) before audio is allowed to start again.
 - **Security.** The password is never stored in plain text. PBKDF2 (210k rounds) derives the lock-screen check, the device-authentication key and the NAS's secret network address from it. Only devices that prove they know the password can transfer files. `config.js` is public, so use a long password.
 - **Storage.** Files live in the NAS phone's browser storage (IndexedDB). Installing to the home screen gives more room and protects it from Safari's 7-day cleanup. Settings shows how much space is used and available.
-- **Mobile data needs a relay (TURN) server.** Mobile carriers put phones behind shared addresses that block direct phone-to-phone links, so a member on mobile data shows **"Can't reach NAS"** (Wi-Fi usually works). PeerJS's free public relay no longer works. To fix this:
-  1. Sign up for a free TURN service, for example [metered.ca](https://www.metered.ca/) (TURN Server, free plan).
-  2. Copy its ICE servers list (urls, username, credential).
-  3. Paste it into `ICE_SERVERS` in `config.js` and push.
+- **Mobile data and other networks need a relay (TURN) server.** Home routers and mobile carriers block direct links from outside, so a phone that isn't on the NAS's Wi-Fi shows **"Can't reach NAS"** without one. The main relay is **Cloudflare Realtime TURN** (about 1000 GB/month free), reached through a tiny Worker that keeps the secret off the public site. The Metered credentials in `ICE_SERVERS` are the backup.
 
-  Transfers through the relay count against its monthly quota. `config.js` is public, so stay on a free plan with a hard limit.
+  **Cloudflare setup (once):**
+  1. Cloudflare dashboard → **Realtime → TURN** → create a key. Copy the **Key ID** and **API token**.
+  2. **Workers & Pages → Create → Worker**, name it (e.g. `phone-nas-turn`) → Deploy → **Edit code**, paste `turn-worker/worker.js` → Deploy.
+  3. Worker → **Settings → Variables and Secrets**: add Secrets `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`, and Text `ALLOWED_ORIGINS` = `https://<user>.github.io`.
+  4. Put the Worker's URL in `TURN_URL` in `config.js` and push.
 
 ## Files
 
@@ -63,5 +64,6 @@ app.js        all app logic        app.css     styles
 config.js     password verifier & network options
 sw.js         offline app shell    manifest.webmanifest, icons/   home-screen install
 version.json  current version: phones check it and update themselves
+turn-worker/worker.js              Cloudflare Worker that hands out relay credentials (deploy on Cloudflare, not GitHub)
 vendor/peerjs.min.js               WebRTC helper library (PeerJS 1.5.4, MIT)
 ```

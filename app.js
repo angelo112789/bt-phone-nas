@@ -17,10 +17,10 @@
 'use strict';
 
 const CFG = Object.assign({
-  APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_LOCKED: false, NAS_EPOCH: 1, PEER_OPTIONS: {}, ICE_SERVERS: null,
+  APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_LOCKED: false, NAS_EPOCH: 1, PEER_OPTIONS: {}, ICE_SERVERS: null, TURN_URL: '',
 }, window.NAS_CONFIG || {});
 
-const APP_VERSION = 15;      // bump together with version.json and sw.js VERSION on every release
+const APP_VERSION = 16;      // bump together with version.json and sw.js VERSION on every release
 const CHUNK = 64 * 1024;     // bytes per transfer chunk
 const WINDOW = 8;            // chunks in flight
 const BASE = new URL(document.baseURI).href; // captured before any pushState
@@ -175,9 +175,40 @@ const Store = {
   async usage() { const fs = await Store.list(); return { count: fs.length, bytes: fs.reduce((a, f) => a + f.size, 0) }; },
 };
 
+/* Relay (TURN) servers. With TURN_URL set, short-lived Cloudflare credentials come from a small
+ * Worker (the secret stays there). They're cached and refreshed. If the Worker can't be reached,
+ * the static ICE_SERVERS in config.js (Metered) are the backup. */
+const Ice = {
+  servers: null, src: 'config',
+  cached() { try { const c = JSON.parse(localStorage.getItem('nas.ice') || 'null'); return c && c.exp > Date.now() ? c : null; } catch { return null; } },
+  async load(force) {
+    if (!CFG.TURN_URL) return;
+    const c = !force && this.cached();
+    if (c && c.exp - Date.now() > 12 * 3600e3) { this.servers = c.servers; this.src = 'cloudflare'; return; }
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 5000);
+      const r = await fetch(CFG.TURN_URL, { cache: 'no-store', signal: ctl.signal }); clearTimeout(to);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const list = (await r.json()).iceServers;
+      if (!Array.isArray(list) || !list.some((x) => [].concat(x.urls).some((u) => /^turns?:/.test(u)))) throw new Error('no TURN servers');
+      this.servers = [...list, { urls: 'stun:stun.l.google.com:19302' }]; this.src = 'cloudflare';
+      localStorage.setItem('nas.ice', JSON.stringify({ servers: this.servers, exp: Date.now() + 47 * 3600e3 }));
+    } catch (e) {
+      console.warn('TURN credentials unavailable, using config.js backup:', e.message || e);
+      if (c) { this.servers = c.servers; this.src = 'cloudflare'; } // still valid, just due for refresh
+      else if (!this.servers) this.src = 'config';
+    }
+    // Long-running NAS: new connections pick up fresh credentials without restarting the peer.
+    if (NODE?.peer?.options && this.list()) NODE.peer.options.config = { ...(NODE.peer.options.config || {}), iceServers: this.list() };
+  },
+  list() { return this.servers || CFG.ICE_SERVERS || null; },
+};
+if (CFG.TURN_URL) setInterval(() => Ice.load(), 6 * 3600e3);
+
 function peerOpts() {
   const o = { debug: 1, ...CFG.PEER_OPTIONS };
-  if (CFG.ICE_SERVERS) o.config = { iceServers: CFG.ICE_SERVERS };
+  const list = Ice.list();
+  if (list) o.config = { ...(o.config || {}), iceServers: list };
   return o;
 }
 
@@ -1378,6 +1409,7 @@ const App = {
     render();
   },
   async unlocked(keys, remember) {
+    await Ice.load(); // relay credentials first (max 5s; falls back to config.js)
     KEYS = keys;
     sessionStorage.setItem('nas.keys', keys.raw);
     LS.set('keys', remember ? keys.raw : null);
