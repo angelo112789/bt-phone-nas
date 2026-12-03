@@ -1,8 +1,8 @@
 /* Service worker: makes the home-screen app open instantly and work offline (UI shell only). */
-const VERSION = 'phone-nas-v16';
+const VERSION = 'phone-nas-v17';
 const SHELL = [
   './', 'upload/', 'download/', 'settings/',
-  'app.js', 'app.css', 'config.js', 'vendor/peerjs.min.js', 'manifest.webmanifest',
+  'app.js', 'app.css', 'config.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 
