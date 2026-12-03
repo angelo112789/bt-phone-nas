@@ -20,7 +20,7 @@ const CFG = Object.assign({
   APP_NAME: 'Phone NAS', GROUP_NAME: 'family', PASSWORD_VERIFIER: '', NAS_LOCKED: false, NAS_EPOCH: 1, PEER_OPTIONS: {}, ICE_SERVERS: null,
 }, window.NAS_CONFIG || {});
 
-const APP_VERSION = 14;      // bump together with version.json and sw.js VERSION on every release
+const APP_VERSION = 15;      // bump together with version.json and sw.js VERSION on every release
 const CHUNK = 64 * 1024;     // bytes per transfer chunk
 const WINDOW = 8;            // chunks in flight
 const BASE = new URL(document.baseURI).href; // captured before any pushState
@@ -427,7 +427,9 @@ class NasClient {
     const conn = this.conn = this.peer.connect(KEYS.nasId, {
       reliable: true, serialization: 'binary', metadata: { deviceId: ME.id, name: ME.name, cnonce: this.cnonce },
     });
-    const t = setTimeout(() => { if (!conn.open && this.conn === conn) { conn.close(); this.setStatus('offline'); this.retry(5000); } }, 20000);
+    // The signalling server knows the NAS (otherwise 'peer-unavailable' fires within a second or two),
+    // but no network path opened: this network blocks a direct link and no relay (TURN) got through.
+    const t = setTimeout(() => { if (!conn.open && this.conn === conn) { conn.close(); this.setStatus('unreachable'); this.retry(5000); } }, 20000);
     let heard = Date.now(); let tick = Date.now();
     conn.on('open', () => {
       clearTimeout(t); this.setStatus('auth'); heard = tick = Date.now();
@@ -743,7 +745,7 @@ function statusInfo() {
     conflict: ['NAS address in use', 'bad'], reclaiming: ['Reclaiming NAS address…', 'warn'],
   })[s] || [s, ''];
   return ({
-    connecting: ['Connecting…', 'warn'], offline: ['NAS offline', 'bad'], auth: ['Checking…', 'warn'],
+    connecting: ['Connecting…', 'warn'], offline: ['NAS offline', 'bad'], unreachable: ['Can’t reach NAS', 'bad'], auth: ['Checking…', 'warn'],
     ready: ['Connected', 'ok'],
     denied: ['Password mismatch', 'bad'], unsupported: ['Browser unsupported', 'bad'],
   })[s] || [s, ''];
@@ -767,6 +769,9 @@ function notReadyCard() {
     offline: NasInfo.configured
       ? [`The NAS${NODE?.nasName ? ` (“${NODE.nasName}”)` : ''} is offline`, 'Uploads will wait and resume automatically once the NAS phone is back online.']
       : ['No NAS set up yet', 'Pick one device to store the files: go to Settings → Use this device as NAS.'],
+    unreachable: ['Can’t reach the NAS from this network', CFG.ICE_SERVERS
+      ? 'The NAS is online, but neither a direct link nor the relay server got through. Try Wi-Fi, or check the TURN details in config.js.'
+      : 'The NAS is online, but this network (often mobile data) blocks a direct phone-to-phone link. Use Wi-Fi for now. To make mobile data work, add a TURN relay server in config.js (see README). It keeps retrying.'],
     denied: ['Password mismatch', 'The NAS uses a different group password.'],
     unsupported: ['Browser not supported', 'Use Safari on iPhone or Chrome on Android.'],
   }[s] || ['Not connected', ''];
@@ -775,7 +780,7 @@ function notReadyCard() {
       'Still trying… The NAS phone needs the app open (or Background mode on) and an internet connection.');
   }
   return h('div', { class: 'card center' },
-    h('div', { style: 'font-size:2.2rem' }, s === 'offline' ? (NasInfo.configured ? '📴' : '💾') : '⏳'),
+    h('div', { style: 'font-size:2.2rem' }, s === 'offline' ? (NasInfo.configured ? '📴' : '💾') : s === 'unreachable' ? '📶' : '⏳'),
     h('h2', {}, msg[0]), h('p', { class: 'muted' }, msg[1]),
     s === 'offline' && !NasInfo.configured ? h('button', { class: 'btn primary', onclick: () => go('settings') }, 'Open Settings') : null);
 }

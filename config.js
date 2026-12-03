@@ -26,10 +26,15 @@ window.NAS_CONFIG = {
   // Optional: your own PeerJS signalling server (default: free public 0.peerjs.com).
   // PEER_OPTIONS: { host: 'peer.example.com', port: 443, path: '/', secure: true },
 
-  // Optional: custom STUN/TURN servers. Add a TURN server if some phones on
-  // strict mobile networks can't connect.
+  // Relay (TURN) server: needed for phones on MOBILE DATA (and some strict Wi-Fi) to reach the NAS.
+  // Without one, those phones show "Can't reach NAS". PeerJS's free public relay no longer works.
+  // Get free TURN credentials (e.g. metered.ca → TURN Server → free plan → "Show ICE servers"),
+  // then uncomment and paste them below. Note: this file is public, so anyone could use your
+  // relay quota. Keep the free plan so nobody can run up a bill.
   // ICE_SERVERS: [
   //   { urls: 'stun:stun.l.google.com:19302' },
-  //   { urls: 'turn:turn.example.com:3478', username: 'user', credential: 'pass' },
+  //   { urls: 'turn:YOUR-TURN-HOST:80',                username: 'USERNAME', credential: 'PASSWORD' },
+  //   { urls: 'turn:YOUR-TURN-HOST:443?transport=tcp', username: 'USERNAME', credential: 'PASSWORD' },
+  //   { urls: 'turns:YOUR-TURN-HOST:443',              username: 'USERNAME', credential: 'PASSWORD' },
   // ],
 };

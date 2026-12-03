@@ -48,7 +48,12 @@ Go to **Settings → Security → Generate a new password verifier**, paste the 
   - After a reboot or app restart, the phone needs one tap in the app (a "Resume" banner) before audio is allowed to start again.
 - **Security.** The password is never stored in plain text. PBKDF2 (210k rounds) derives the lock-screen check, the device-authentication key and the NAS's secret network address from it. Only devices that prove they know the password can transfer files. `config.js` is public, so use a long password.
 - **Storage.** Files live in the NAS phone's browser storage (IndexedDB). Installing to the home screen gives more room and protects it from Safari's 7-day cleanup. Settings shows how much space is used and available.
-- **Strict networks.** Some mobile carriers block direct connections. PeerJS falls back to its public relay. For reliability you can add your own TURN server in `ICE_SERVERS`.
+- **Mobile data needs a relay (TURN) server.** Mobile carriers put phones behind shared addresses that block direct phone-to-phone links, so a member on mobile data shows **"Can't reach NAS"** (Wi-Fi usually works). PeerJS's free public relay no longer works. To fix this:
+  1. Sign up for a free TURN service, for example [metered.ca](https://www.metered.ca/) (TURN Server, free plan).
+  2. Copy its ICE servers list (urls, username, credential).
+  3. Paste it into `ICE_SERVERS` in `config.js` and push.
+
+  Transfers through the relay count against its monthly quota. `config.js` is public, so stay on a free plan with a hard limit.
 
 ## Files
 
